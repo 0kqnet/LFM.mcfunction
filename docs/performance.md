@@ -122,6 +122,13 @@ Q4事前展開版は同じ42行/tick・同じLayer 3区間で31.12から18.20ms/
 
 ## 棄却した案
 
+gate行とup行を同じtickで交互に評価し、その場でSwiGLUへ流すFFN融合も試作しました。
+中間の8192要素配列2本と別SwiGLU走査は消えますが、42融合行/tickでは3000 tickが
+47.86ms/tick、26融合行/tickでも30.54ms/tickでした。後者はLayer 4 FFN row 4277まで
+進んだものの、非融合版の等価計算量あたり実時間より約40%遅いため棄却しました。
+大きなproviderをgate/upで1行ごとに切り替えることと、2つの重みchunkの同時保持が、
+連続して同じproviderを評価するホットループより不利だと推定しています。
+
 `row`、`chunk_row`、`chunk` をscoreboardだけで進め、tick末にNBTへ同期する試作は、
 同じ到達点で23.72から25.57ms/tickへ7.8%悪化しました。単純なstorage int providerは
 十分軽く、scoreboardコマンドと同期の追加コストが上回ったため採用していません。
