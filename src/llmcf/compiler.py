@@ -308,7 +308,7 @@ def compile_model(
     )
 
     manifest = {
-        "schema": 2,
+        "schema": 3,
         "model": {
             "repository": lock["repository"],
             "revision": lock["revision"],
@@ -320,6 +320,7 @@ def compile_model(
         "architecture": {key: model.metadata[key] for key in EXPECTED},
         "blocks_per_chunk": blocks_per_chunk,
         "runtime_weight_layout": "row_grouped_quant_blocks",
+        "runtime_q4_0_encoding": "signed_byte_array",
         "structure_count": structure_count + 4,
         "tensors": tensor_entries,
         "execution": _execution_plan(model),

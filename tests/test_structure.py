@@ -55,7 +55,8 @@ class StructureTests(unittest.TestCase):
             write_quant_chunk(path, "q4.weight", 0, [block])
             decoded = gzip.decompress(path.read_bytes())
         self.assertIn(b"q4.weight", decoded)
-        self.assertIn(b"qs", decoded)
+        self.assertIn(b"q", decoded)
+        self.assertNotIn(b"qs", decoded)
         self.assertIn(b"d", decoded)
 
     def test_writes_reversed_complete_quant_rows(self):
@@ -66,6 +67,7 @@ class StructureTests(unittest.TestCase):
             decoded = gzip.decompress(path.read_bytes())
         self.assertIn(b"rows", decoded)
         self.assertIn(b"blocks_per_row", decoded)
+        self.assertIn(b"q", decoded)
         self.assertIn(struct.pack(">f", 2.0), decoded)
 
     def test_writes_rope_table_structure(self):

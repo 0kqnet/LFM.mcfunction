@@ -9,6 +9,7 @@ from .nbt import (
     TAG_FLOAT,
     TAG_INT,
     TAG_STRING,
+    ByteArray,
     Double,
     Float,
     Int,
@@ -181,7 +182,7 @@ def quant_block_tag(block: Q2KBlock | Q3KBlock | Q6KBlock | Q40BlockGroup) -> di
     if isinstance(block, Q40BlockGroup):
         return {
             "d": ListTag(TAG_FLOAT, [Float(value) for value in block.d]),
-            "qs": IntArray(block.packed_qs()),
+            "q": ByteArray(block.unpacked_quants()),
         }
     if isinstance(block, Q2KBlock):
         return {

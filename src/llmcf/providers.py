@@ -96,10 +96,7 @@ def q4_0_term(
     if not 0 <= position < 256:
         raise ValueError(position)
     block, local = divmod(position, 32)
-    lane = local % 16
-    packed = packed_byte(f"{weight_path}.qs", block * 16 + lane)
-    nibble = floor_mod(floor_div(packed, 16) if local >= 16 else packed, 16)
-    quant = int_sub(nibble, 8)
+    quant = int_storage(f"{weight_path}.q[{position}]")
     weight = mul(float_storage(f"{weight_path}.d[{block}]"), from_int(quant))
     return mul(float_storage(f"{activation_path}[{activation_offset + position}]"), weight)
 
@@ -111,18 +108,14 @@ def q4_0_dot_provider(
     activation_offset: int = 0,
     weight_path: str = "weight",
 ) -> dict[str, Any]:
-    """Evaluate Q4_0 blocks while loading each block scale only once."""
+    """Evaluate pre-unpacked Q4_0 blocks while loading each scale once."""
     if width not in (32, 64, 128, 256):
         raise ValueError("kernel width must be 32, 64, 128, or 256")
     blocks: list[Provider] = []
     for block_start in range(0, width, 32):
         terms: list[Provider] = []
         for position in range(block_start, block_start + 32):
-            block, local = divmod(position, 32)
-            lane = local % 16
-            packed = packed_byte(f"{weight_path}.qs", block * 16 + lane)
-            nibble = floor_mod(floor_div(packed, 16) if local >= 16 else packed, 16)
-            quant = from_int(int_sub(nibble, 8))
+            quant = from_int(int_storage(f"{weight_path}.q[{position}]"))
             terms.append(
                 mul(
                     float_storage(f"{activation_path}[{activation_offset + position}]"),

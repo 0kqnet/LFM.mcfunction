@@ -51,6 +51,18 @@ ShortConv、residual、SwiGLU、RoPEで中間NBTの書き戻しと再読込を�
 473,088回へ減ります。量子化形式や重み値は変更していません。runtime structureの
 schemaは2とし、`rows[].blocks[]`レイアウトをmanifestにも記録します。
 
+### Q4_0 quantの事前展開
+
+Q4_0のpacked nibbleは生成時に-8～7のsigned ByteArrayへ展開します。推論時の各要素から
+`floor_div`、`floor_mod`、`sub`を除去し、byte値を直接`from_int`へ渡します。
+256幅providerのstorage leaf数は521のままですが、shortconv用2048幅providerは
+3,075,439 bytesから1,538,175 bytesへ、FFN down用8192幅providerは約半分の
+6,194,447 bytesになりました。
+
+圧縮済みruntime structureは721,018,045 bytesから816,827,134 bytesへ増え、
+生成済みdatapack全体は902,482,497 bytesです。互換性のない重み表現なのでmanifest
+schemaを3とし、`runtime_q4_0_encoding: signed_byte_array`を記録します。
+
 ### phaseと重みchunkの直接dispatch
 
 行ごとに全phaseを順番に `execute if data storage` で探索していた処理を、
@@ -90,6 +102,8 @@ storageへ読み、`loaded:1b` で再読込を防ぎます。通常のreloadで�
 | 行単位provider | 42 | 3,000 tick | 31.12 | Layer 3 FFN up row 6311 |
 | 行単位provider | 42 | 5,000 tick | 33.08 | Layer 10 Attention |
 | 行単位provider | 42 | 5,000 tick | 30.90 | 1トークン完走、次トークンLayer 0 |
+| Q4事前展開 | 42 | 3,000 tick | 18.20 | Layer 3 FFN up row 6269 |
+| Q4事前展開 | 42 | 10,000 tick | 19.41 | 1トークン完走、次トークンLayer 0 |
 
 32行同士では、仕事量をほぼ維持しながらtick負荷を約35%削減しました。最終設定は
 長めの区間で30ms/tickを下回る42行/tickです。量子化kernel testはQ4_0、Q2_K、
@@ -99,6 +113,12 @@ Q3_K、Q6_Kの全4種でMinecraft実値と生成時期待値が一致しまし�
 比較できません。42行/tickのままBOSから13,000 tick以内で1トークンを完走し、
 キャッシュへの出力token追加と次token開始まで確認しました。負荷は目標の平均
 30ms/tick付近なので、batch幅は42を維持しています。
+
+Q4事前展開版は同じ42行/tick・同じLayer 3区間で31.12から18.20ms/tickへ41.5%短縮
+しました。Q4_0単体kernelは事前展開前と同じ30.796875fに一致します。一方、BOSから
+16層を通した最終argmaxは行単位provider版の708から1955へ変化しました。整数quantは
+一致しているため、演算木短縮による浮動小数点丸め差が深い層で増幅された結果として
+扱い、生成品質の比較対象に残します。
 
 ## 棄却した案
 

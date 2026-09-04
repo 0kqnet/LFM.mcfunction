@@ -120,17 +120,19 @@ class ProviderTests(unittest.TestCase):
             self.assertIn("weight.d", provider)
             self.assertIn("activation[31]", provider)
 
-    def test_q4_0_term_selects_scale_and_nibbles(self):
+    def test_q4_0_term_reads_preunpacked_signed_quant(self):
         low = repr(q4_0_term(32))
         high = repr(q4_0_term(63))
         self.assertIn("weight.d[1]", low)
-        self.assertIn("weight.qs[4]", low)
-        self.assertIn("weight.qs[7]", high)
-        self.assertIn("minecraft:floor_div", high)
+        self.assertIn("weight.q[32]", low)
+        self.assertIn("weight.q[63]", high)
+        self.assertNotIn("minecraft:floor_div", high)
 
     def test_q4_dot_factors_block_scales(self):
         provider = quant_dot_provider("Q4_0", 256)
         self.assertEqual(count_storage_providers(provider), 521)
+        self.assertNotIn("minecraft:floor_div", repr(provider))
+        self.assertNotIn("minecraft:floor_mod", repr(provider))
 
     def test_q6_dot_factors_tensor_and_lane_scales(self):
         provider = quant_dot_provider("Q6_K", 256)
@@ -138,8 +140,8 @@ class ProviderTests(unittest.TestCase):
 
     def test_quant_row_provider_reads_every_row_block(self):
         provider = repr(quant_row_dot_provider("Q4_0", 1024, "normalized"))
-        self.assertIn("weight_row.blocks[0].qs", provider)
-        self.assertIn("weight_row.blocks[3].qs", provider)
+        self.assertIn("weight_row.blocks[0].q", provider)
+        self.assertIn("weight_row.blocks[3].q", provider)
         self.assertIn("normalized[1023]", provider)
         self.assertNotIn("row_acc", provider)
 

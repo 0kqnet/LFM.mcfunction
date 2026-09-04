@@ -53,6 +53,8 @@ class Q2KTests(unittest.TestCase):
         self.assertEqual(values[224:240], [-64.0] * 16)
         self.assertEqual(values[240:], [56.0] * 16)
         self.assertEqual(group.dot([1.0] * 256), -576.0)
+        self.assertEqual(group.unpacked_quants()[:16], bytes([248] * 16))
+        self.assertEqual(group.unpacked_quants()[16:32], bytes([7] * 16))
 
 
 if __name__ == "__main__":

@@ -53,6 +53,17 @@ class Q40BlockGroup:
     def packed_qs(self) -> tuple[int, ...]:
         return pack_bytes_i32(self.qs)
 
+    def unpacked_quants(self) -> bytes:
+        """Return logical Q4_0 values as signed bytes in activation order."""
+        if len(self.qs) != 128:
+            raise ValueError("invalid Q4_0 quant array")
+        result = bytearray()
+        for block in range(8):
+            q_base = block * 16
+            result.extend(((self.qs[q_base + lane] & 0x0F) - 8) & 0xFF for lane in range(16))
+            result.extend(((self.qs[q_base + lane] >> 4) - 8) & 0xFF for lane in range(16))
+        return bytes(result)
+
 
 @dataclass(frozen=True)
 class Q2KBlock:
