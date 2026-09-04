@@ -91,15 +91,16 @@ def q4_0_term(
     position: int,
     activation_path: str = "activation",
     activation_offset: int = 0,
+    weight_path: str = "weight",
 ) -> dict[str, Any]:
     if not 0 <= position < 256:
         raise ValueError(position)
     block, local = divmod(position, 32)
     lane = local % 16
-    packed = packed_byte("weight.qs", block * 16 + lane)
+    packed = packed_byte(f"{weight_path}.qs", block * 16 + lane)
     nibble = floor_mod(floor_div(packed, 16) if local >= 16 else packed, 16)
     quant = int_sub(nibble, 8)
-    weight = mul(float_storage(f"weight.d[{block}]"), from_int(quant))
+    weight = mul(float_storage(f"{weight_path}.d[{block}]"), from_int(quant))
     return mul(float_storage(f"{activation_path}[{activation_offset + position}]"), weight)
 
 
@@ -108,6 +109,7 @@ def q4_0_dot_provider(
     include_accumulator: bool = True,
     activation_path: str = "activation",
     activation_offset: int = 0,
+    weight_path: str = "weight",
 ) -> dict[str, Any]:
     """Evaluate Q4_0 blocks while loading each block scale only once."""
     if width not in (32, 64, 128, 256):
@@ -118,7 +120,7 @@ def q4_0_dot_provider(
         for position in range(block_start, block_start + 32):
             block, local = divmod(position, 32)
             lane = local % 16
-            packed = packed_byte("weight.qs", block * 16 + lane)
+            packed = packed_byte(f"{weight_path}.qs", block * 16 + lane)
             nibble = floor_mod(floor_div(packed, 16) if local >= 16 else packed, 16)
             quant = from_int(int_sub(nibble, 8))
             terms.append(
@@ -127,23 +129,23 @@ def q4_0_dot_provider(
                     quant,
                 )
             )
-        blocks.append(mul(float_storage(f"weight.d[{block_start // 32}]"), add(*terms)))
+        blocks.append(mul(float_storage(f"{weight_path}.d[{block_start // 32}]"), add(*terms)))
     result = add(*blocks)
     return add(float_storage("row_acc"), result) if include_accumulator else result
 
 
-def q2k_quant(position: int) -> dict[str, Any]:
+def q2k_quant(position: int, weight_path: str = "weight") -> dict[str, Any]:
     if not 0 <= position < 256:
         raise ValueError(position)
     group, lane = divmod(position, 16)
     local_group = group % 8
     q_index = (group // 8) * 32 + (local_group % 2) * 16 + lane
     shift = (local_group // 2) * 2
-    return floor_mod(floor_div(packed_byte("weight.qs", q_index), 1 << shift), 4)
+    return floor_mod(floor_div(packed_byte(f"{weight_path}.qs", q_index), 1 << shift), 4)
 
 
-def q2k_scale_nibble(group: int, high: bool) -> dict[str, Any]:
-    scale_byte = packed_byte("weight.scales", group)
+def q2k_scale_nibble(group: int, high: bool, weight_path: str = "weight") -> dict[str, Any]:
+    scale_byte = packed_byte(f"{weight_path}.scales", group)
     return floor_div(scale_byte, 16) if high else floor_mod(scale_byte, 16)
 
 
@@ -151,14 +153,15 @@ def q2k_term(
     position: int,
     activation_path: str = "activation",
     activation_offset: int = 0,
+    weight_path: str = "weight",
 ) -> dict[str, Any]:
     group = position // 16
-    quant = from_int(q2k_quant(position))
-    scale = from_int(q2k_scale_nibble(group, high=False))
-    minimum = from_int(q2k_scale_nibble(group, high=True))
+    quant = from_int(q2k_quant(position, weight_path))
+    scale = from_int(q2k_scale_nibble(group, high=False, weight_path=weight_path))
+    minimum = from_int(q2k_scale_nibble(group, high=True, weight_path=weight_path))
     weight = sub(
-        mul(float_storage("weight.d"), scale, quant),
-        mul(float_storage("weight.dmin"), minimum),
+        mul(float_storage(f"{weight_path}.d"), scale, quant),
+        mul(float_storage(f"{weight_path}.dmin"), minimum),
     )
     return mul(float_storage(f"{activation_path}[{activation_offset + position}]"), weight)
 
@@ -168,51 +171,57 @@ def q2k_dot_provider(
     include_accumulator: bool = True,
     activation_path: str = "activation",
     activation_offset: int = 0,
+    weight_path: str = "weight",
 ) -> dict[str, Any]:
     if width not in (32, 64, 128, 256):
         raise ValueError("kernel width must be 32, 64, 128, or 256")
-    terms = [q2k_term(position, activation_path, activation_offset) for position in range(width)]
+    terms = [q2k_term(position, activation_path, activation_offset, weight_path) for position in range(width)]
     partials = [add(*terms[index : index + 16]) for index in range(0, len(terms), 16)]
     if include_accumulator:
         return add(float_storage("row_acc"), *partials)
     return add(*partials)
 
 
-def q3k_term(position: int, activation_path: str = "activation", activation_offset: int = 0) -> dict[str, Any]:
+def q3k_term(
+    position: int,
+    activation_path: str = "activation",
+    activation_offset: int = 0,
+    weight_path: str = "weight",
+) -> dict[str, Any]:
     group, lane = divmod(position, 16)
     local_group = group % 8
     q_index = (group // 8) * 32 + (local_group % 2) * 16 + lane
     shift = (local_group // 2) * 2
-    low = floor_mod(floor_div(packed_byte("weight.qs", q_index), 1 << shift), 4)
+    low = floor_mod(floor_div(packed_byte(f"{weight_path}.qs", q_index), 1 << shift), 4)
     mask = 1 << (group // 2)
     high = floor_mod(
-        floor_div(packed_byte("weight.hmask", (local_group % 2) * 16 + lane), mask),
+        floor_div(packed_byte(f"{weight_path}.hmask", (local_group % 2) * 16 + lane), mask),
         2,
     )
     quant = int_sub(int_add(low, int_mul(high, 4)), 4)
     weight = mul(
-        float_storage("weight.d"),
-        from_int(int_storage(f"weight.scales[{group}]")),
+        float_storage(f"{weight_path}.d"),
+        from_int(int_storage(f"{weight_path}.scales[{group}]")),
         from_int(quant),
     )
     return mul(float_storage(f"{activation_path}[{activation_offset + position}]"), weight)
 
 
-def q6k_value(position: int) -> dict[str, Any]:
+def q6k_value(position: int, weight_path: str = "weight") -> dict[str, Any]:
     if not 0 <= position < 256:
         raise ValueError(position)
     half, local = divmod(position, 128)
     segment, lane = divmod(local, 32)
     ql_index = half * 64 + lane + (32 if segment in (1, 3) else 0)
-    ql_byte = packed_byte("weight.ql", ql_index)
+    ql_byte = packed_byte(f"{weight_path}.ql", ql_index)
     low = floor_mod(floor_div(ql_byte, 16 if segment >= 2 else 1), 16)
-    qh_byte = packed_byte("weight.qh", half * 32 + lane)
+    qh_byte = packed_byte(f"{weight_path}.qh", half * 32 + lane)
     high = floor_mod(floor_div(qh_byte, 1 << (segment * 2)), 4)
     quant = int_sub(int_add(low, int_mul(high, 16)), 32)
     scale_index = half * 8 + lane // 16 + segment * 2
     return mul(
-        float_storage("weight.d"),
-        from_int(int_storage(f"weight.scales[{scale_index}]")),
+        float_storage(f"{weight_path}.d"),
+        from_int(int_storage(f"{weight_path}.scales[{scale_index}]")),
         from_int(quant),
     )
 
@@ -222,6 +231,7 @@ def q6k_dot_provider(
     include_accumulator: bool = True,
     activation_path: str = "activation",
     activation_offset: int = 0,
+    weight_path: str = "weight",
 ) -> dict[str, Any]:
     """Evaluate Q6_K with the tensor and 16-lane scales factored out."""
     if width not in (32, 64, 128, 256):
@@ -235,9 +245,9 @@ def q6k_dot_provider(
             if half * 8 + lane // 16 + segment * 2 != scale_index:
                 continue
             ql_index = half * 64 + lane + (32 if segment in (1, 3) else 0)
-            ql_byte = packed_byte("weight.ql", ql_index)
+            ql_byte = packed_byte(f"{weight_path}.ql", ql_index)
             low = floor_mod(floor_div(ql_byte, 16 if segment >= 2 else 1), 16)
-            qh_byte = packed_byte("weight.qh", half * 32 + lane)
+            qh_byte = packed_byte(f"{weight_path}.qh", half * 32 + lane)
             high = floor_mod(floor_div(qh_byte, 1 << (segment * 2)), 4)
             quant = from_int(int_sub(int_add(low, int_mul(high, 16)), 32))
             terms.append(
@@ -249,36 +259,74 @@ def q6k_dot_provider(
         if terms:
             scale_groups.append(
                 mul(
-                    from_int(int_storage(f"weight.scales[{scale_index}]")),
+                    from_int(int_storage(f"{weight_path}.scales[{scale_index}]")),
                     add(*terms),
                 )
             )
-    result = mul(float_storage("weight.d"), add(*scale_groups))
+    result = mul(float_storage(f"{weight_path}.d"), add(*scale_groups))
     return add(float_storage("row_acc"), result) if include_accumulator else result
 
 
-def q6k_term(position: int, activation_path: str = "activation", activation_offset: int = 0) -> dict[str, Any]:
-    return mul(float_storage(f"{activation_path}[{activation_offset + position}]"), q6k_value(position))
+def q6k_term(
+    position: int,
+    activation_path: str = "activation",
+    activation_offset: int = 0,
+    weight_path: str = "weight",
+) -> dict[str, Any]:
+    return mul(
+        float_storage(f"{activation_path}[{activation_offset + position}]"),
+        q6k_value(position, weight_path),
+    )
 
 
-def quant_dot_provider(kind: str, width: int = 256, include_accumulator: bool = True, activation_path: str = "activation", activation_offset: int = 0) -> dict[str, Any]:
+def quant_dot_provider(
+    kind: str,
+    width: int = 256,
+    include_accumulator: bool = True,
+    activation_path: str = "activation",
+    activation_offset: int = 0,
+    weight_path: str = "weight",
+) -> dict[str, Any]:
     if width not in (32, 64, 128, 256):
         raise ValueError("kernel width must be 32, 64, 128, or 256")
     if kind == "Q4_0":
-        return q4_0_dot_provider(width, include_accumulator, activation_path, activation_offset)
+        return q4_0_dot_provider(width, include_accumulator, activation_path, activation_offset, weight_path)
     if kind == "Q6_K":
-        return q6k_dot_provider(width, include_accumulator, activation_path, activation_offset)
+        return q6k_dot_provider(width, include_accumulator, activation_path, activation_offset, weight_path)
     term_factory = {
         "Q2_K": q2k_term,
         "Q3_K": q3k_term,
     }.get(kind)
     if term_factory is None:
         raise ValueError(f"unsupported quant type: {kind}")
-    terms = [term_factory(position, activation_path, activation_offset) for position in range(width)]
+    terms = [term_factory(position, activation_path, activation_offset, weight_path) for position in range(width)]
     partials = [add(*terms[index : index + 16]) for index in range(0, len(terms), 16)]
     if include_accumulator:
         return add(float_storage("row_acc"), *partials)
     return add(*partials)
+
+
+def quant_row_dot_provider(
+    kind: str,
+    width: int,
+    activation_path: str = "activation",
+    weight_path: str = "weight_row.blocks",
+) -> dict[str, Any]:
+    """Evaluate a complete quantized matrix row in one compute invocation."""
+    if width < 256 or width % 256:
+        raise ValueError("row width must be a positive multiple of 256")
+    blocks = [
+        quant_dot_provider(
+            kind,
+            256,
+            include_accumulator=False,
+            activation_path=activation_path,
+            activation_offset=block * 256,
+            weight_path=f"{weight_path}[{block}]",
+        )
+        for block in range(width // 256)
+    ]
+    return blocks[0] if len(blocks) == 1 else add(*blocks)
 
 
 def rms_l2_provider(width: int = 2048, input_path: str = "activation") -> dict[str, Any]:

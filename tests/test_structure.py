@@ -10,6 +10,7 @@ from llmcf.structure import (
     write_character_token_table,
     write_q2k_chunk,
     write_quant_chunk,
+    write_quant_row_chunk,
     write_rope_table,
     write_string_table,
 )
@@ -56,6 +57,16 @@ class StructureTests(unittest.TestCase):
         self.assertIn(b"q4.weight", decoded)
         self.assertIn(b"qs", decoded)
         self.assertIn(b"d", decoded)
+
+    def test_writes_reversed_complete_quant_rows(self):
+        blocks = [Q40BlockGroup((float(index),) * 8, bytes(128)) for index in range(4)]
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "q4-rows.nbt"
+            write_quant_row_chunk(path, "q4.weight", 0, blocks, blocks_per_row=2)
+            decoded = gzip.decompress(path.read_bytes())
+        self.assertIn(b"rows", decoded)
+        self.assertIn(b"blocks_per_row", decoded)
+        self.assertIn(struct.pack(">f", 2.0), decoded)
 
     def test_writes_rope_table_structure(self):
         with tempfile.TemporaryDirectory() as directory:

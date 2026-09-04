@@ -11,6 +11,7 @@ from typing import Any
 from .providers import (
     q6k_value,
     quant_dot_provider,
+    quant_row_dot_provider,
     rms_apply_provider,
     rms_l2_provider,
     rms_scale_provider,
@@ -334,17 +335,11 @@ def configure_token_embedding_runtime(
     _json(paths.int_providers / "token_embedding" / "chunk.json", {"type": "minecraft:floor_div", "left": job_value("input_token"), "right": rows_per_chunk})
     _json(paths.int_providers / "token_embedding" / "chunk_row.json", {"type": "minecraft:floor_mod", "left": job_value("input_token"), "right": rows_per_chunk})
     _json(
-        paths.int_providers / "token_embedding" / "block_index.json",
+        paths.int_providers / "token_embedding" / "row_index.json",
         {
             "type": "minecraft:sub",
-            "left": 2047,
-            "right": {
-                "type": "minecraft:add",
-                "inputs": [
-                    {"type": "minecraft:mul", "inputs": [job_value("chunk_row"), 8]},
-                    job_value("block"),
-                ],
-            },
+            "left": rows_per_chunk - 1,
+            "right": job_value("chunk_row"),
         },
     )
     _json(paths.int_providers / "token_embedding" / "increment_block.json", {"type": "minecraft:add", "inputs": [job_value("block"), 1]})
@@ -369,23 +364,33 @@ def configure_token_embedding_runtime(
                     f"execute in lfm:runtime positioned 0 0 0 run place template lfm:runtime/lm_head/{chunk:03d}",
                     "execute in lfm:runtime positioned 0 0 0 run data modify storage lfm:scratch embedding set from entity @e[type=minecraft:marker,tag=lfm.weight_chunk,limit=1,sort=nearest] data",
                     "execute in lfm:runtime run kill @e[type=minecraft:marker,tag=lfm.weight_chunk]",
-                    'data modify storage lfm:job phase set value "token_embedding_apply"',
                 ]
             ),
         )
     _text(
         paths.functions / "runtime" / "token_embedding" / "load.mcfunction",
-        "function lfm:runtime/token_embedding/load_selected with storage lfm:job",
+        "\n".join(
+            [
+                "function lfm:runtime/token_embedding/load_selected with storage lfm:job",
+                "data modify storage lfm:scratch embedding_args.index set compute default integer lfm:token_embedding/row_index",
+                "function lfm:runtime/token_embedding/select_row with storage lfm:scratch embedding_args",
+                'data modify storage lfm:job phase set value "token_embedding_apply"',
+            ]
+        ),
     )
     _text(
         paths.functions / "runtime" / "token_embedding" / "load_selected.mcfunction",
         "$return run function lfm:runtime/token_embedding/load/$(chunk)",
     )
     _text(
+        paths.functions / "runtime" / "token_embedding" / "select_row.mcfunction",
+        "$data modify storage lfm:scratch embedding_row set from storage lfm:scratch embedding.rows[$(index)]",
+    )
+    _text(
         paths.functions / "runtime" / "token_embedding" / "append_selected.mcfunction",
         "\n".join(
             [
-                "$data modify storage lfm:scratch weight set from storage lfm:scratch embedding.blocks[$(index)]",
+                "$data modify storage lfm:scratch weight set from storage lfm:scratch embedding_row.blocks[$(index)]",
                 "function lfm:runtime/embedding/append_block",
             ]
         ),
@@ -394,7 +399,7 @@ def configure_token_embedding_runtime(
         paths.functions / "runtime" / "token_embedding" / "step.mcfunction",
         "\n".join(
             [
-                "data modify storage lfm:scratch embedding_args.index set compute default integer lfm:token_embedding/block_index",
+                "data modify storage lfm:scratch embedding_args.index set from storage lfm:job block",
                 "function lfm:runtime/token_embedding/append_selected with storage lfm:scratch embedding_args",
                 "data modify storage lfm:job block set compute default integer lfm:token_embedding/increment_block",
                 "execute if data storage lfm:job {block:8} run return run function lfm:runtime/token_embedding/done",
@@ -562,16 +567,10 @@ def configure_shortconv0_in_runtime(
     chunk_count = rows // rows_per_chunk
     projection_work = work_offset + input_width * rows
     total_work = projection_work if total_work is None else total_work
-    for block in range(input_width // 256):
-        _json(
-            paths.float_providers / "shortconv0_in" / f"block_{block}.json",
-            quant_dot_provider(
-                kind,
-                256,
-                activation_path="normalized",
-                activation_offset=block * 256,
-            ),
-        )
+    _json(
+        paths.float_providers / "shortconv0_in" / "row.json",
+        quant_row_dot_provider(kind, input_width, activation_path="normalized"),
+    )
     for provider_name, field in (("increment_row", "row"), ("increment_chunk_row", "chunk_row"), ("increment_chunk", "chunk")):
         _json(
             paths.int_providers / "shortconv0_in" / f"{provider_name}.json",
@@ -625,15 +624,11 @@ def configure_shortconv0_in_runtime(
         paths.functions / "runtime" / "shortconv0_in" / "load_selected.mcfunction",
         "$return run function lfm:runtime/shortconv0_in/load/$(chunk)",
     )
-    row_commands = ["data modify storage lfm:scratch row_acc set value 0.0f"]
-    for block in range(input_width // 256):
-        row_commands.extend(
-            [
-                "data modify storage lfm:scratch weight set from storage lfm:scratch matrix.blocks[-1]",
-                "data remove storage lfm:scratch matrix.blocks[-1]",
-                f"data modify storage lfm:scratch row_acc set compute default float lfm:shortconv0_in/block_{block}",
-            ]
-        )
+    row_commands = [
+        "data modify storage lfm:scratch weight_row set from storage lfm:scratch matrix.rows[-1]",
+        "data remove storage lfm:scratch matrix.rows[-1]",
+        "data modify storage lfm:scratch row_acc set compute default float lfm:shortconv0_in/row",
+    ]
     row_commands.extend(
         [
             "data modify storage lfm:scratch shortconv0.in_proj append from storage lfm:scratch row_acc",
@@ -748,17 +743,21 @@ def configure_shortconv0_mix_runtime(
 def configure_shortconv0_out_runtime(paths: PackPaths, work_offset: int = 4096 + 2048 * 6144 + 2048, next_phase: str | None = None, kind: str = "Q2_K") -> None:
     width, rows, rows_per_chunk = 2048, 2048, 256
     total_work = work_offset + width * rows
-    for block in range(8):
-        _json(paths.float_providers / "shortconv0_out" / f"block_{block}.json", quant_dot_provider(kind, 256, activation_path="shortconv0.mixed", activation_offset=block * 256))
+    _json(
+        paths.float_providers / "shortconv0_out" / "row.json",
+        quant_row_dot_provider(kind, width, activation_path="shortconv0.mixed"),
+    )
     for provider_name, field in (("increment_row", "row"), ("increment_chunk_row", "chunk_row"), ("increment_chunk", "chunk")):
         _json(paths.int_providers / "shortconv0_out" / f"{provider_name}.json", {"type": "minecraft:add", "inputs": [{"type": "minecraft:storage", "storage": "lfm:job", "path": field, "fallback": 0}, 1]})
     for chunk in range(8):
         _text(paths.functions / "runtime" / "shortconv0_out" / "load" / f"{chunk}.mcfunction", "\n".join([f"execute in lfm:runtime positioned 0 0 0 run place template lfm:runtime/shortconv0_out/{chunk:03d}", "execute in lfm:runtime positioned 0 0 0 run data modify storage lfm:scratch matrix set from entity @e[type=minecraft:marker,tag=lfm.weight_chunk,limit=1,sort=nearest] data", "execute in lfm:runtime run kill @e[type=minecraft:marker,tag=lfm.weight_chunk]", "data modify storage lfm:job chunk_row set value 0", 'data modify storage lfm:job phase set value "shortconv0_out"']))
     _text(paths.functions / "runtime" / "shortconv0_out" / "load.mcfunction", "\n".join(["execute if data storage lfm:job {chunk:0} run data modify storage lfm:scratch shortconv0.output set value []", "function lfm:runtime/shortconv0_out/load_selected with storage lfm:job"]))
     _text(paths.functions / "runtime" / "shortconv0_out" / "load_selected.mcfunction", "$return run function lfm:runtime/shortconv0_out/load/$(chunk)")
-    commands = ["data modify storage lfm:scratch row_acc set value 0.0f"]
-    for block in range(8):
-        commands.extend(["data modify storage lfm:scratch weight set from storage lfm:scratch matrix.blocks[-1]", "data remove storage lfm:scratch matrix.blocks[-1]", f"data modify storage lfm:scratch row_acc set compute default float lfm:shortconv0_out/block_{block}"])
+    commands = [
+        "data modify storage lfm:scratch weight_row set from storage lfm:scratch matrix.rows[-1]",
+        "data remove storage lfm:scratch matrix.rows[-1]",
+        "data modify storage lfm:scratch row_acc set compute default float lfm:shortconv0_out/row",
+    ]
     commands.extend(["data modify storage lfm:scratch shortconv0.output append from storage lfm:scratch row_acc", "data modify storage lfm:job row set compute default integer lfm:shortconv0_out/increment_row", "data modify storage lfm:job chunk_row set compute default integer lfm:shortconv0_out/increment_chunk_row", f"execute if data storage lfm:job {{row:{rows}}} run return run function lfm:runtime/shortconv0_out/done", f"execute if data storage lfm:job {{chunk_row:{rows_per_chunk}}} run data modify storage lfm:job chunk set compute default integer lfm:shortconv0_out/increment_chunk", f'execute if data storage lfm:job {{chunk_row:{rows_per_chunk}}} run data modify storage lfm:job phase set value "shortconv0_out_load"'])
     _text(paths.functions / "runtime" / "shortconv0_out" / "row.mcfunction", "\n".join(commands))
     done = [f"data modify storage lfm:job processed_weights set value {total_work}"]
@@ -831,8 +830,10 @@ def configure_quant_matvec_runtime(
     rows_per_chunk = 2048 // blocks_per_row
     chunk_count = rows // rows_per_chunk
     if write_float_providers:
-        for block in range(blocks_per_row):
-            _json(paths.float_providers / provider_name / f"block_{block}.json", quant_dot_provider(kind, 256, activation_path=input_path, activation_offset=block * 256))
+        _json(
+            paths.float_providers / provider_name / "row.json",
+            quant_row_dot_provider(kind, input_width, activation_path=input_path),
+        )
     for counter_provider, field in (("increment_row", "row"), ("increment_chunk_row", "chunk_row"), ("increment_chunk", "chunk")):
         _json(paths.int_providers / name / f"{counter_provider}.json", {"type": "minecraft:add", "inputs": [{"type": "minecraft:storage", "storage": "lfm:job", "path": field, "fallback": 0}, 1]})
     for chunk in range(chunk_count):
@@ -852,9 +853,11 @@ def configure_quant_matvec_runtime(
     load_commands.append(f"function lfm:runtime/{name}/load_selected with storage lfm:job")
     _text(paths.functions / "runtime" / name / "load.mcfunction", "\n".join(load_commands))
     _text(paths.functions / "runtime" / name / "load_selected.mcfunction", f"$return run function lfm:runtime/{name}/load/$(chunk)")
-    commands = ["data modify storage lfm:scratch row_acc set value 0.0f"]
-    for block in range(blocks_per_row):
-        commands.extend(["data modify storage lfm:scratch weight set from storage lfm:scratch matrix.blocks[-1]", "data remove storage lfm:scratch matrix.blocks[-1]", f"data modify storage lfm:scratch row_acc set compute default float lfm:{provider_name}/block_{block}"])
+    commands = [
+        "data modify storage lfm:scratch weight_row set from storage lfm:scratch matrix.rows[-1]",
+        "data remove storage lfm:scratch matrix.rows[-1]",
+        f"data modify storage lfm:scratch row_acc set compute default float lfm:{provider_name}/row",
+    ]
     if write_output:
         commands.append(f"data modify storage lfm:scratch {output_path} append from storage lfm:scratch row_acc")
     if online_argmax:
@@ -2005,8 +2008,8 @@ def _api_functions(paths: PackPaths) -> None:
     )
     _text(api / "pause.mcfunction", 'execute if data storage lfm:job {state:"running"} run data modify storage lfm:job state set value "paused"')
     _text(api / "resume.mcfunction", 'execute if data storage lfm:job {state:"paused"} run data modify storage lfm:job state set value "running"\nexecute if data storage lfm:job {state:"recovered"} run data modify storage lfm:job state set value "running"')
-    _text(api / "cancel.mcfunction", 'execute if data storage lfm:job {state:"running"} run data modify storage lfm:job state set value "cancelled"\ndata remove storage lfm:scratch chunk\ndata remove storage lfm:scratch weight\ndata remove storage lfm:scratch activation\ndata remove storage lfm:scratch row_acc')
-    scratch_roots = ["embedding", "activation", "normalized", "weight", "matrix", "row_acc", "scalar", "rms0", "rms1", "shortconv0", "hidden0", "ffn_input0", "ffn0", "attn"] + [f"layer{layer}_output" for layer in range(16)]
+    _text(api / "cancel.mcfunction", 'execute if data storage lfm:job {state:"running"} run data modify storage lfm:job state set value "cancelled"\ndata remove storage lfm:scratch chunk\ndata remove storage lfm:scratch weight\ndata remove storage lfm:scratch weight_row\ndata remove storage lfm:scratch embedding\ndata remove storage lfm:scratch embedding_row\ndata remove storage lfm:scratch activation\ndata remove storage lfm:scratch row_acc')
+    scratch_roots = ["embedding", "embedding_row", "activation", "normalized", "weight", "weight_row", "matrix", "row_acc", "scalar", "rms0", "rms1", "shortconv0", "hidden0", "ffn_input0", "ffn0", "attn"] + [f"layer{layer}_output" for layer in range(16)]
     reset_commands = [f"data remove storage lfm:scratch {root}" for root in scratch_roots]
     reset_commands.extend(
         [

@@ -42,6 +42,7 @@ from .structure import (
     write_character_token_table,
     write_float_tensor,
     write_quant_chunk,
+    write_quant_row_chunk,
     write_rope_table,
     write_string_table,
 )
@@ -175,6 +176,9 @@ def compile_model(
             elif tensor.type_name in QUANT_LAYOUTS:
                 if tensor.elements % 256:
                     raise ValueError(f"quant tensor is not QK_K-aligned: {tensor.name}")
+                if len(tensor.dimensions) != 2 or tensor.dimensions[0] % 256:
+                    raise ValueError(f"quant runtime tensor is not a row-aligned matrix: {tensor.name}")
+                blocks_per_row = tensor.dimensions[0] // 256
                 block_bytes, block_class = QUANT_LAYOUTS[tensor.type_name]
                 total_blocks = tensor.elements // 256
                 if total_blocks % blocks_per_chunk:
@@ -192,11 +196,12 @@ def compile_model(
                     ]
                     if tensor.name == "token_embd.weight" and first_block == 0:
                         bos_blocks = list(blocks[8:16])
-                    write_quant_chunk(
+                    write_quant_row_chunk(
                         paths.structures / "runtime" / runtime_path / f"{chunk_index:03d}.nbt",
                         tensor.name,
                         first_block,
                         blocks,
+                        blocks_per_row,
                     )
                 entry["structure_count"] = chunk_count
                 structure_count += chunk_count
@@ -303,7 +308,7 @@ def compile_model(
     )
 
     manifest = {
-        "schema": 1,
+        "schema": 2,
         "model": {
             "repository": lock["repository"],
             "revision": lock["revision"],
@@ -314,6 +319,7 @@ def compile_model(
         },
         "architecture": {key: model.metadata[key] for key in EXPECTED},
         "blocks_per_chunk": blocks_per_chunk,
+        "runtime_weight_layout": "row_grouped_quant_blocks",
         "structure_count": structure_count + 4,
         "tensors": tensor_entries,
         "execution": _execution_plan(model),
@@ -470,11 +476,12 @@ def compile_bos_pack(
                     block_class.from_bytes(raw[offset : offset + block_bytes])
                     for offset in range(0, len(raw), block_bytes)
                 ]
-                write_quant_chunk(
+                write_quant_row_chunk(
                     paths.structures / "runtime" / structure_path / f"{chunk:03d}.nbt",
                     matrix_tensor.name,
                     chunk * 2048,
                     matrix_blocks,
+                    blocks_per_row,
                 )
                 for row_offset in range(0, len(matrix_blocks), blocks_per_row):
                     outputs.append(

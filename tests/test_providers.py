@@ -28,6 +28,7 @@ from llmcf.providers import (
     q2k_quant,
     q6k_value,
     quant_dot_provider,
+    quant_row_dot_provider,
     rms_apply_provider,
     rms_l2_provider,
     rms_scale_provider,
@@ -135,6 +136,13 @@ class ProviderTests(unittest.TestCase):
         provider = quant_dot_provider("Q6_K", 256)
         self.assertEqual(count_storage_providers(provider), 786)
 
+    def test_quant_row_provider_reads_every_row_block(self):
+        provider = repr(quant_row_dot_provider("Q4_0", 1024, "normalized"))
+        self.assertIn("weight_row.blocks[0].qs", provider)
+        self.assertIn("weight_row.blocks[3].qs", provider)
+        self.assertIn("normalized[1023]", provider)
+        self.assertNotIn("row_acc", provider)
+
     def test_q6_value_has_no_activation_dependency(self):
         provider = repr(q6k_value(255))
         self.assertIn("weight.qh[15]", provider)
@@ -182,7 +190,8 @@ class ProviderTests(unittest.TestCase):
             row = (paths.functions / "runtime" / "shortconv0_in" / "row.mcfunction").read_text()
             loader = (paths.functions / "runtime" / "shortconv0_in" / "load.mcfunction").read_text()
             loader_count = len(list((paths.functions / "runtime" / "shortconv0_in" / "load").glob("*.mcfunction")))
-        self.assertEqual(row.count("row_acc set compute"), 8)
+        self.assertEqual(row.count("row_acc set compute"), 1)
+        self.assertIn("matrix.rows[-1]", row)
         self.assertIn("load_selected with storage lfm:job", loader)
         self.assertEqual(loader_count, 24)
         self.assertIn("shortconv0.in_proj set value []", loader)
@@ -217,7 +226,7 @@ class ProviderTests(unittest.TestCase):
             row = (paths.functions / "runtime" / "ffn_gate0" / "row.mcfunction").read_text()
             loader = (paths.functions / "runtime" / "ffn_gate0" / "load.mcfunction").read_text()
             loader_count = len(list((paths.functions / "runtime" / "ffn_gate0" / "load").glob("*.mcfunction")))
-        self.assertEqual(row.count("row_acc set compute"), 8)
+        self.assertEqual(row.count("row_acc set compute"), 1)
         self.assertIn("load_selected with storage lfm:job", loader)
         self.assertEqual(loader_count, 32)
 
@@ -231,7 +240,7 @@ class ProviderTests(unittest.TestCase):
             row = (paths.functions / "runtime" / "ffn_down0" / "row.mcfunction").read_text()
             loader = (paths.functions / "runtime" / "ffn_down0" / "load.mcfunction").read_text()
             loader_count = len(list((paths.functions / "runtime" / "ffn_down0" / "load").glob("*.mcfunction")))
-        self.assertEqual(row.count("row_acc set compute"), 32)
+        self.assertEqual(row.count("row_acc set compute"), 1)
         self.assertIn("load_selected with storage lfm:job", loader)
         self.assertEqual(loader_count, 32)
         self.assertIn("chunk_row:64", row)
@@ -254,7 +263,7 @@ class ProviderTests(unittest.TestCase):
             mix_load = (paths.functions / "runtime" / "layer1_shortconv_mix" / "load.mcfunction").read_text()
             mix_final = (paths.functions / "runtime" / "layer1_shortconv_mix" / "block_7.mcfunction").read_text()
         self.assertEqual(float_before, float_after)
-        self.assertIn("lfm:shortconv0_in/block_7", row)
+        self.assertIn("lfm:shortconv0_in/row", row)
         self.assertIn("lfm:runtime/layers/001/shortconv_in/000", loader)
         self.assertIn('phase set value "layer1_done"', final)
         self.assertIn("lfm:cache shortconv.layer1.prev1", mix_load)
@@ -275,11 +284,11 @@ class ProviderTests(unittest.TestCase):
             score_done = (paths.functions / "runtime" / "layer2_attn_context" / "score_done_check.mcfunction").read_text()
             head0 = (paths.functions / "runtime" / "layer2_attn_k_norm" / "head_00.mcfunction").read_text()
             q_rope = (paths.functions / "runtime" / "layer2_attn_q_rope" / "head_31.mcfunction").read_text()
-        self.assertEqual(float_after - float_before, 222)
-        self.assertIn("lfm:attention_v/block_7", v_row)
-        self.assertIn("lfm:attention_k/block_7", k_row)
-        self.assertIn("lfm:attention_k/block_7", q_row)
-        self.assertIn("lfm:attention_out/block_7", out_row)
+        self.assertEqual(float_after - float_before, 201)
+        self.assertIn("lfm:attention_v/row", v_row)
+        self.assertIn("lfm:attention_k/row", k_row)
+        self.assertIn("lfm:attention_k/row", q_row)
+        self.assertIn("lfm:attention_out/row", out_row)
         self.assertIn("lfm:cache attention.layer2.keys append", cache_load)
         self.assertIn("keys[$(pos)][64]", key_select)
         self.assertIn("$(context_length)", score_done)
@@ -296,7 +305,7 @@ class ProviderTests(unittest.TestCase):
             loader = (paths.functions / "runtime" / "lm_head" / "load.mcfunction").read_text()
             done = (paths.functions / "runtime" / "lm_head" / "done.mcfunction").read_text()
             load = (paths.functions / "load.mcfunction").read_text()
-        self.assertEqual(float_after - float_before, 8)
+        self.assertEqual(float_after - float_before, 1)
         self.assertNotIn("logits append", row)
         self.assertIn("row_acc 10000000", row)
         self.assertLess(row.index("result.token_id"), row.index("increment_row"))
@@ -378,16 +387,16 @@ class ProviderTests(unittest.TestCase):
             step = (paths.functions / "runtime" / "token_embedding" / "step.mcfunction").read_text()
             api = (paths.functions / "api" / "start_token.mcfunction").read_text()
             continuation = (paths.functions / "api" / "continue.mcfunction").read_text()
-            block_index = (paths.int_providers / "token_embedding" / "block_index.json").read_text()
+            row_index = (paths.int_providers / "token_embedding" / "row_index.json").read_text()
             load_selected = (paths.functions / "runtime" / "token_embedding" / "load_selected.mcfunction").read_text()
             load255 = (paths.functions / "runtime" / "token_embedding" / "load" / "255.mcfunction").read_text()
         self.assertIn("token_embedding/chunk", prepare)
         self.assertIn("load_selected with storage lfm:job", loader)
         self.assertIn("load/$(chunk)", load_selected)
         self.assertIn("lm_head/255", load255)
-        self.assertIn("embedding.blocks[$(index)]", selected)
-        self.assertIn("block_index", step)
-        self.assertIn("2047", block_index)
+        self.assertIn("embedding_row.blocks[$(index)]", selected)
+        self.assertIn("job block", step)
+        self.assertIn("255", row_index)
         self.assertIn("$(token)", api)
         self.assertIn("result.token_id", continuation)
         self.assertIn("token_embedding/start", continuation)

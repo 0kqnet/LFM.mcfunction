@@ -40,6 +40,17 @@ Q4_0は32要素ブロックのscaleを和の外へ、Q6_Kは全体scaleと16lane
 26.3の `data modify ... append compute` 1コマンドへ置換しました。RMSNorm、
 ShortConv、residual、SwiGLU、RoPEで中間NBTの書き戻しと再読込を避けます。
 
+### 量子化行の単一provider化
+
+従来は入力256要素ごとに重みcompoundをstorageへコピーし、`compute`して、
+結果を`row_acc`へ書き戻していました。現在はstructure内で量子化blockを行単位に
+まとめ、1行分を1つのprovider treeとして評価します。Q4_0の8192幅なら、1行あたり
+32回あった`weight`コピー・block削除・`compute`を、それぞれ1回に削減します。
+
+モデル全体では、1トークンあたりの量子化`compute`起動回数が4,571,136回から
+473,088回へ減ります。量子化形式や重み値は変更していません。runtime structureの
+schemaは2とし、`rows[].blocks[]`レイアウトをmanifestにも記録します。
+
 ### phaseと重みchunkの直接dispatch
 
 行ごとに全phaseを順番に `execute if data storage` で探索していた処理を、
@@ -63,7 +74,8 @@ storageへ読み、`loaded:1b` で再読込を防ぎます。通常のreloadで�
 
 `compile-model` は全148 tensor、Layer 0～15、tied LM head、tokenizer、RoPEを
 ストリーム生成します。実行に使わない汎用 `weights/` 複製は作らず、実行用structure
-だけを保持します。生成物は2,295 structureで、固定function/structure参照切れは0です。
+だけを保持します。行単位レイアウトの生成物は2,291 structureで、固定function/structure
+参照切れは0です。
 
 ## 実測
 
@@ -75,10 +87,18 @@ storageへ読み、`loaded:1b` で再読込を防ぎます。通常のreloadで�
 | provider・dispatch最適化 | 32 | 1,000 tick | 23.72 | Layer 1 ShortConv row 735 |
 | scoreboard counter試作 | 32 | 1,000 tick | 25.57 | Layer 1 ShortConv row 735 |
 | 最終設定 | 42 | 3,000 tick | 27.77 | Layer 3 FFN |
+| 行単位provider | 42 | 3,000 tick | 31.12 | Layer 3 FFN up row 6311 |
+| 行単位provider | 42 | 5,000 tick | 33.08 | Layer 10 Attention |
+| 行単位provider | 42 | 5,000 tick | 30.90 | 1トークン完走、次トークンLayer 0 |
 
 32行同士では、仕事量をほぼ維持しながらtick負荷を約35%削減しました。最終設定は
 長めの区間で30ms/tickを下回る42行/tickです。量子化kernel testはQ4_0、Q2_K、
 Q3_K、Q6_Kの全4種でMinecraft実値と生成時期待値が一致しました。
+
+行単位provider版は1行の仕事量が大幅に増えたため、ms/tickだけでは旧版との速度を
+比較できません。42行/tickのままBOSから13,000 tick以内で1トークンを完走し、
+キャッシュへの出力token追加と次token開始まで確認しました。負荷は目標の平均
+30ms/tick付近なので、batch幅は42を維持しています。
 
 ## 棄却した案
 

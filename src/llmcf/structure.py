@@ -40,6 +40,36 @@ def quant_chunk_structure(
     return marker_structure(marker_data, first_block, data_version)
 
 
+def quant_row_chunk_structure(
+    tensor: str,
+    first_block: int,
+    blocks: Sequence[Q2KBlock | Q3KBlock | Q6KBlock | Q40BlockGroup],
+    blocks_per_row: int,
+    data_version: int = DEFAULT_DATA_VERSION,
+) -> dict:
+    if blocks_per_row <= 0 or len(blocks) % blocks_per_row:
+        raise ValueError("quant row chunk requires complete rows")
+    rows = [
+        {
+            "blocks": ListTag(
+                TAG_COMPOUND,
+                [quant_block_tag(block) for block in blocks[offset : offset + blocks_per_row]],
+            )
+        }
+        for offset in range(0, len(blocks), blocks_per_row)
+    ]
+    rows.reverse()
+    marker_data = {
+        "schema": Int(2),
+        "tensor": tensor,
+        "first_block": Long(first_block),
+        "row_count": Int(len(rows)),
+        "blocks_per_row": Int(blocks_per_row),
+        "rows": ListTag(TAG_COMPOUND, rows),
+    }
+    return marker_structure(marker_data, first_block, data_version)
+
+
 def marker_structure(data: dict, uuid_seed: int, data_version: int = DEFAULT_DATA_VERSION) -> dict:
     entity_nbt = {
         "id": "minecraft:marker",
@@ -187,6 +217,26 @@ def write_quant_chunk(
     write_gzip_nbt(
         path,
         quant_chunk_structure(tensor, first_block, blocks, data_version),
+    )
+
+
+def write_quant_row_chunk(
+    path: str | Path,
+    tensor: str,
+    first_block: int,
+    blocks: Sequence[Q2KBlock | Q3KBlock | Q6KBlock | Q40BlockGroup],
+    blocks_per_row: int,
+    data_version: int = DEFAULT_DATA_VERSION,
+) -> None:
+    write_gzip_nbt(
+        path,
+        quant_row_chunk_structure(
+            tensor,
+            first_block,
+            blocks,
+            blocks_per_row,
+            data_version,
+        ),
     )
 
 
