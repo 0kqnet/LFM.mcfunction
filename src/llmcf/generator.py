@@ -3,6 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import json
 from pathlib import Path
+import re
 import shutil
 import struct
 from typing import Any
@@ -30,7 +31,7 @@ from .structure import write_quant_chunk
 
 
 PACK_FORMAT = 119
-DEFAULT_STEPS_PER_TICK = 32
+DEFAULT_STEPS_PER_TICK = 42
 
 
 @dataclass(frozen=True)
@@ -116,16 +117,16 @@ def generate_kernel_pack(
             [
                 "function lfm:ui/tick",
                 'execute if data storage lfm:job {state:"running"} run function lfm:runtime/tick',
-                'execute if data storage lfm:job {state:"running"} run function lfm:runtime/classify_batch',
+                'execute if data storage lfm:job {state:"running"} run function lfm:runtime/classify_batch with storage lfm:job',
             ]
             + [
-                'execute if data storage lfm:job {state:"running",batchable:1b} run function lfm:runtime/tick_fast'
+                'execute if data storage lfm:job {state:"running",batchable:1b} run function lfm:runtime/tick_fast with storage lfm:job'
             ]
             * (steps_per_tick - 1)
         ),
     )
     _text(
-        paths.functions / "runtime" / "tick.mcfunction",
+        paths.functions / "runtime" / "_routes.txt",
         "\n".join(
             [
                 "data modify storage lfm:job elapsed_ticks set value 0L",
@@ -233,11 +234,8 @@ def configure_bos_embedding_runtime(
 
     append_commands: list[str] = []
     for lane in range(256):
-        append_commands.extend(
-            [
-                f"data modify storage lfm:scratch scalar set compute default float lfm:kernel/q6k_value/{lane:03d}",
-                "data modify storage lfm:scratch activation append from storage lfm:scratch scalar",
-            ]
+        append_commands.append(
+            f"data modify storage lfm:scratch activation append compute default float lfm:kernel/q6k_value/{lane:03d}"
         )
     _text(paths.functions / "runtime" / "embedding" / "append_block.mcfunction", "\n".join(append_commands))
 
@@ -288,7 +286,7 @@ def configure_bos_embedding_runtime(
         ),
     )
     _text(
-        paths.functions / "runtime" / "tick.mcfunction",
+        paths.functions / "runtime" / "_routes.txt",
         "\n".join(
             [
                 "data modify storage lfm:job elapsed_ticks set value 0L",
@@ -365,7 +363,7 @@ def configure_token_embedding_runtime(
     chunk_count = vocab_size // rows_per_chunk
     for chunk in range(chunk_count):
         _text(
-            paths.functions / "runtime" / "token_embedding" / f"load_{chunk:03d}.mcfunction",
+            paths.functions / "runtime" / "token_embedding" / "load" / f"{chunk}.mcfunction",
             "\n".join(
                 [
                     f"execute in lfm:runtime positioned 0 0 0 run place template lfm:runtime/lm_head/{chunk:03d}",
@@ -377,10 +375,11 @@ def configure_token_embedding_runtime(
         )
     _text(
         paths.functions / "runtime" / "token_embedding" / "load.mcfunction",
-        "\n".join(
-            f"execute if data storage lfm:job {{chunk:{chunk}}} run return run function lfm:runtime/token_embedding/load_{chunk:03d}"
-            for chunk in range(chunk_count)
-        ),
+        "function lfm:runtime/token_embedding/load_selected with storage lfm:job",
+    )
+    _text(
+        paths.functions / "runtime" / "token_embedding" / "load_selected.mcfunction",
+        "$return run function lfm:runtime/token_embedding/load/$(chunk)",
     )
     _text(
         paths.functions / "runtime" / "token_embedding" / "append_selected.mcfunction",
@@ -497,11 +496,8 @@ def configure_rms0_runtime(
     for block in range(block_count):
         commands: list[str] = []
         for index in range(block * 256, (block + 1) * 256):
-            commands.extend(
-                [
-                    f"data modify storage lfm:scratch scalar set compute default float lfm:rms0/apply/{index:04d}",
-                    "data modify storage lfm:scratch normalized append from storage lfm:scratch scalar",
-                ]
+            commands.append(
+                f"data modify storage lfm:scratch normalized append compute default float lfm:rms0/apply/{index:04d}"
             )
         processed = work_offset + (block + 1) * 256
         commands.extend(
@@ -540,7 +536,7 @@ def configure_rms0_runtime(
             for block in range(block_count)
         ),
     )
-    tick = paths.functions / "runtime" / "tick.mcfunction"
+    tick = paths.functions / "runtime" / "_routes.txt"
     lines = tick.read_text(encoding="utf-8").rstrip().splitlines()
     lines.extend(
         [
@@ -576,36 +572,17 @@ def configure_shortconv0_in_runtime(
                 activation_offset=block * 256,
             ),
         )
-    _json(
-        paths.int_providers / "shortconv0_in" / "increment_row.json",
-        {
-            "type": "minecraft:add",
-            "inputs": [
-                {"type": "minecraft:storage", "storage": "lfm:job", "path": "row", "fallback": 0},
-                1,
-            ],
-        },
-    )
-    _json(
-        paths.int_providers / "shortconv0_in" / "increment_chunk_row.json",
-        {
-            "type": "minecraft:add",
-            "inputs": [
-                {"type": "minecraft:storage", "storage": "lfm:job", "path": "chunk_row", "fallback": 0},
-                1,
-            ],
-        },
-    )
-    _json(
-        paths.int_providers / "shortconv0_in" / "increment_chunk.json",
-        {
-            "type": "minecraft:add",
-            "inputs": [
-                {"type": "minecraft:storage", "storage": "lfm:job", "path": "chunk", "fallback": 0},
-                1,
-            ],
-        },
-    )
+    for provider_name, field in (("increment_row", "row"), ("increment_chunk_row", "chunk_row"), ("increment_chunk", "chunk")):
+        _json(
+            paths.int_providers / "shortconv0_in" / f"{provider_name}.json",
+            {
+                "type": "minecraft:add",
+                "inputs": [
+                    {"type": "minecraft:storage", "storage": "lfm:job", "path": field, "fallback": 0},
+                    1,
+                ],
+            },
+        )
     _json(
         paths.int_providers / "shortconv0_in" / "processed.json",
         {
@@ -622,10 +599,9 @@ def configure_shortconv0_in_runtime(
             ],
         },
     )
-
     for chunk in range(chunk_count):
         _text(
-            paths.functions / "runtime" / "shortconv0_in" / f"load_{chunk:02d}.mcfunction",
+            paths.functions / "runtime" / "shortconv0_in" / "load" / f"{chunk}.mcfunction",
             "\n".join(
                 [
                     f"execute in lfm:runtime positioned 0 0 0 run place template lfm:runtime/shortconv0_in/{chunk:03d}",
@@ -639,12 +615,15 @@ def configure_shortconv0_in_runtime(
     _text(
         paths.functions / "runtime" / "shortconv0_in" / "load.mcfunction",
         "\n".join(
-            ["execute if data storage lfm:job {chunk:0} run data modify storage lfm:scratch shortconv0.in_proj set value []"]
-            + [
-                f"execute if data storage lfm:job {{chunk:{chunk}}} run return run function lfm:runtime/shortconv0_in/load_{chunk:02d}"
-                for chunk in range(chunk_count)
+            [
+                "execute if data storage lfm:job {chunk:0} run data modify storage lfm:scratch shortconv0.in_proj set value []",
+                "function lfm:runtime/shortconv0_in/load_selected with storage lfm:job",
             ]
         ),
+    )
+    _text(
+        paths.functions / "runtime" / "shortconv0_in" / "load_selected.mcfunction",
+        "$return run function lfm:runtime/shortconv0_in/load/$(chunk)",
     )
     row_commands = ["data modify storage lfm:scratch row_acc set value 0.0f"]
     for block in range(input_width // 256):
@@ -687,7 +666,7 @@ def configure_shortconv0_in_runtime(
             ]
         )
     _text(paths.functions / "runtime" / "shortconv0_in" / "done.mcfunction", "\n".join(done_commands))
-    tick = paths.functions / "runtime" / "tick.mcfunction"
+    tick = paths.functions / "runtime" / "_routes.txt"
     lines = tick.read_text(encoding="utf-8").rstrip().splitlines()
     lines.extend(
         [
@@ -735,10 +714,8 @@ def configure_shortconv0_mix_runtime(
         for index in range(block * 256, (block + 1) * 256):
             commands.extend(
                 [
-                    f"data modify storage lfm:scratch scalar set compute default float lfm:shortconv0_mix/state/{index:04d}",
-                    "data modify storage lfm:scratch shortconv0.conv_state append from storage lfm:scratch scalar",
-                    f"data modify storage lfm:scratch scalar set compute default float lfm:shortconv0_mix/output/{index:04d}",
-                    "data modify storage lfm:scratch shortconv0.mixed append from storage lfm:scratch scalar",
+                    f"data modify storage lfm:scratch shortconv0.conv_state append compute default float lfm:shortconv0_mix/state/{index:04d}",
+                    f"data modify storage lfm:scratch shortconv0.mixed append compute default float lfm:shortconv0_mix/output/{index:04d}",
                 ]
             )
         processed = work_offset + (block + 1) * 256
@@ -757,7 +734,7 @@ def configure_shortconv0_mix_runtime(
                 commands.extend([f'data modify storage lfm:job phase set value "{next_phase}"', "data modify storage lfm:job row set value 0", "data modify storage lfm:job chunk set value 0", "data modify storage lfm:job chunk_row set value 0"])
         _text(paths.functions / "runtime" / "shortconv0_mix" / f"block_{block}.mcfunction", "\n".join(commands))
     _text(paths.functions / "runtime" / "shortconv0_mix" / "step.mcfunction", "\n".join(f"execute if data storage lfm:job {{block:{block}}} run function lfm:runtime/shortconv0_mix/block_{block}" for block in range(block_count)))
-    tick = paths.functions / "runtime" / "tick.mcfunction"
+    tick = paths.functions / "runtime" / "_routes.txt"
     lines = tick.read_text(encoding="utf-8").rstrip().splitlines()
     lines.extend(
         [
@@ -773,11 +750,12 @@ def configure_shortconv0_out_runtime(paths: PackPaths, work_offset: int = 4096 +
     total_work = work_offset + width * rows
     for block in range(8):
         _json(paths.float_providers / "shortconv0_out" / f"block_{block}.json", quant_dot_provider(kind, 256, activation_path="shortconv0.mixed", activation_offset=block * 256))
-    for name, path in (("increment_row", "row"), ("increment_chunk_row", "chunk_row"), ("increment_chunk", "chunk")):
-        _json(paths.int_providers / "shortconv0_out" / f"{name}.json", {"type": "minecraft:add", "inputs": [{"type": "minecraft:storage", "storage": "lfm:job", "path": path, "fallback": 0}, 1]})
+    for provider_name, field in (("increment_row", "row"), ("increment_chunk_row", "chunk_row"), ("increment_chunk", "chunk")):
+        _json(paths.int_providers / "shortconv0_out" / f"{provider_name}.json", {"type": "minecraft:add", "inputs": [{"type": "minecraft:storage", "storage": "lfm:job", "path": field, "fallback": 0}, 1]})
     for chunk in range(8):
-        _text(paths.functions / "runtime" / "shortconv0_out" / f"load_{chunk}.mcfunction", "\n".join([f"execute in lfm:runtime positioned 0 0 0 run place template lfm:runtime/shortconv0_out/{chunk:03d}", "execute in lfm:runtime positioned 0 0 0 run data modify storage lfm:scratch matrix set from entity @e[type=minecraft:marker,tag=lfm.weight_chunk,limit=1,sort=nearest] data", "execute in lfm:runtime run kill @e[type=minecraft:marker,tag=lfm.weight_chunk]", "data modify storage lfm:job chunk_row set value 0", 'data modify storage lfm:job phase set value "shortconv0_out"']))
-    _text(paths.functions / "runtime" / "shortconv0_out" / "load.mcfunction", "\n".join(["execute if data storage lfm:job {chunk:0} run data modify storage lfm:scratch shortconv0.output set value []"] + [f"execute if data storage lfm:job {{chunk:{chunk}}} run return run function lfm:runtime/shortconv0_out/load_{chunk}" for chunk in range(8)]))
+        _text(paths.functions / "runtime" / "shortconv0_out" / "load" / f"{chunk}.mcfunction", "\n".join([f"execute in lfm:runtime positioned 0 0 0 run place template lfm:runtime/shortconv0_out/{chunk:03d}", "execute in lfm:runtime positioned 0 0 0 run data modify storage lfm:scratch matrix set from entity @e[type=minecraft:marker,tag=lfm.weight_chunk,limit=1,sort=nearest] data", "execute in lfm:runtime run kill @e[type=minecraft:marker,tag=lfm.weight_chunk]", "data modify storage lfm:job chunk_row set value 0", 'data modify storage lfm:job phase set value "shortconv0_out"']))
+    _text(paths.functions / "runtime" / "shortconv0_out" / "load.mcfunction", "\n".join(["execute if data storage lfm:job {chunk:0} run data modify storage lfm:scratch shortconv0.output set value []", "function lfm:runtime/shortconv0_out/load_selected with storage lfm:job"]))
+    _text(paths.functions / "runtime" / "shortconv0_out" / "load_selected.mcfunction", "$return run function lfm:runtime/shortconv0_out/load/$(chunk)")
     commands = ["data modify storage lfm:scratch row_acc set value 0.0f"]
     for block in range(8):
         commands.extend(["data modify storage lfm:scratch weight set from storage lfm:scratch matrix.blocks[-1]", "data remove storage lfm:scratch matrix.blocks[-1]", f"data modify storage lfm:scratch row_acc set compute default float lfm:shortconv0_out/block_{block}"])
@@ -789,7 +767,7 @@ def configure_shortconv0_out_runtime(paths: PackPaths, work_offset: int = 4096 +
     else:
         done.extend([f'data modify storage lfm:job phase set value "{next_phase}"', "data modify storage lfm:job block set value 0"])
     _text(paths.functions / "runtime" / "shortconv0_out" / "done.mcfunction", "\n".join(done))
-    tick = paths.functions / "runtime" / "tick.mcfunction"
+    tick = paths.functions / "runtime" / "_routes.txt"
     lines = tick.read_text(encoding="utf-8").rstrip().splitlines()
     lines.extend(['execute if data storage lfm:job {phase:"shortconv0_out_load"} run return run function lfm:runtime/shortconv0_out/load', 'execute if data storage lfm:job {phase:"shortconv0_out"} run return run function lfm:runtime/shortconv0_out/row'])
     _text(tick, "\n".join(lines))
@@ -810,7 +788,7 @@ def configure_residual_ffn_norm0_runtime(
         for block in range(8):
             commands: list[str] = []
             for index in range(block * 256, (block + 1) * 256):
-                commands.extend([f"data modify storage lfm:scratch scalar set compute default float lfm:{provider_root}/{index:04d}", f"data modify storage lfm:scratch {output} append from storage lfm:scratch scalar"])
+                commands.append(f"data modify storage lfm:scratch {output} append compute default float lfm:{provider_root}/{index:04d}")
             commands.append(f"data modify storage lfm:job block set value {block + 1}")
             if block == 7:
                 if stage == "residual0":
@@ -824,7 +802,7 @@ def configure_residual_ffn_norm0_runtime(
         _text(paths.functions / "runtime" / stage / "step.mcfunction", "\n".join(f"execute if data storage lfm:job {{block:{block}}} run function lfm:runtime/{stage}/block_{block}" for block in range(8)))
     _text(paths.functions / "runtime" / "residual0" / "load.mcfunction", "\n".join(["data modify storage lfm:scratch hidden0 set value []", "data modify storage lfm:job block set value 0", 'data modify storage lfm:job phase set value "residual0"']))
     _text(paths.functions / "runtime" / "ffn_norm0" / "load.mcfunction", "\n".join(["execute in lfm:runtime positioned 0 0 0 run place template lfm:runtime/ffn_norm0_weight", "execute in lfm:runtime positioned 0 0 0 run data modify storage lfm:scratch rms1.weight set from entity @e[type=minecraft:marker,tag=lfm.weight_chunk,limit=1,sort=nearest] data", "execute in lfm:runtime run kill @e[type=minecraft:marker,tag=lfm.weight_chunk]", "data modify storage lfm:scratch rms1.l2 set compute default float lfm:ffn_norm0/l2", "data modify storage lfm:scratch rms1.scale set compute default float lfm:ffn_norm0/scale", "data modify storage lfm:scratch ffn_input0 set value []", "data modify storage lfm:job block set value 0", 'data modify storage lfm:job phase set value "ffn_norm0"']))
-    tick = paths.functions / "runtime" / "tick.mcfunction"
+    tick = paths.functions / "runtime" / "_routes.txt"
     lines = tick.read_text(encoding="utf-8").rstrip().splitlines()
     lines.extend(['execute if data storage lfm:job {phase:"residual0_load"} run return run function lfm:runtime/residual0/load', 'execute if data storage lfm:job {phase:"residual0"} run return run function lfm:runtime/residual0/step', 'execute if data storage lfm:job {phase:"ffn_norm0_load"} run return run function lfm:runtime/ffn_norm0/load', 'execute if data storage lfm:job {phase:"ffn_norm0"} run return run function lfm:runtime/ffn_norm0/step'])
     _text(tick, "\n".join(lines))
@@ -858,7 +836,7 @@ def configure_quant_matvec_runtime(
     for counter_provider, field in (("increment_row", "row"), ("increment_chunk_row", "chunk_row"), ("increment_chunk", "chunk")):
         _json(paths.int_providers / name / f"{counter_provider}.json", {"type": "minecraft:add", "inputs": [{"type": "minecraft:storage", "storage": "lfm:job", "path": field, "fallback": 0}, 1]})
     for chunk in range(chunk_count):
-        _text(paths.functions / "runtime" / name / f"load_{chunk:02d}.mcfunction", "\n".join([f"execute in lfm:runtime positioned 0 0 0 run place template lfm:runtime/{structure_name}/{chunk:03d}", "execute in lfm:runtime positioned 0 0 0 run data modify storage lfm:scratch matrix set from entity @e[type=minecraft:marker,tag=lfm.weight_chunk,limit=1,sort=nearest] data", "execute in lfm:runtime run kill @e[type=minecraft:marker,tag=lfm.weight_chunk]", "data modify storage lfm:job chunk_row set value 0", f'data modify storage lfm:job phase set value "{name}"']))
+        _text(paths.functions / "runtime" / name / "load" / f"{chunk}.mcfunction", "\n".join([f"execute in lfm:runtime positioned 0 0 0 run place template lfm:runtime/{structure_name}/{chunk:03d}", "execute in lfm:runtime positioned 0 0 0 run data modify storage lfm:scratch matrix set from entity @e[type=minecraft:marker,tag=lfm.weight_chunk,limit=1,sort=nearest] data", "execute in lfm:runtime run kill @e[type=minecraft:marker,tag=lfm.weight_chunk]", "data modify storage lfm:job chunk_row set value 0", f'data modify storage lfm:job phase set value "{name}"']))
     load_commands: list[str] = []
     if write_output:
         load_commands.append(f"execute if data storage lfm:job {{chunk:0}} run data modify storage lfm:scratch {output_path} set value []")
@@ -871,8 +849,9 @@ def configure_quant_matvec_runtime(
                 "execute if data storage lfm:job {chunk:0} run data modify storage lfm:job result.logit set value -1000000.0f",
             ]
         )
-    load_commands.extend(f"execute if data storage lfm:job {{chunk:{chunk}}} run return run function lfm:runtime/{name}/load_{chunk:02d}" for chunk in range(chunk_count))
+    load_commands.append(f"function lfm:runtime/{name}/load_selected with storage lfm:job")
     _text(paths.functions / "runtime" / name / "load.mcfunction", "\n".join(load_commands))
+    _text(paths.functions / "runtime" / name / "load_selected.mcfunction", f"$return run function lfm:runtime/{name}/load/$(chunk)")
     commands = ["data modify storage lfm:scratch row_acc set value 0.0f"]
     for block in range(blocks_per_row):
         commands.extend(["data modify storage lfm:scratch weight set from storage lfm:scratch matrix.blocks[-1]", "data remove storage lfm:scratch matrix.blocks[-1]", f"data modify storage lfm:scratch row_acc set compute default float lfm:{provider_name}/block_{block}"])
@@ -890,7 +869,7 @@ def configure_quant_matvec_runtime(
     commands.extend([f"data modify storage lfm:job row set compute default integer lfm:{name}/increment_row", f"data modify storage lfm:job chunk_row set compute default integer lfm:{name}/increment_chunk_row", f"execute if data storage lfm:job {{row:{rows}}} run return run function lfm:runtime/{name}/done", f"execute if data storage lfm:job {{chunk_row:{rows_per_chunk}}} run data modify storage lfm:job chunk set compute default integer lfm:{name}/increment_chunk", f'execute if data storage lfm:job {{chunk_row:{rows_per_chunk}}} run data modify storage lfm:job phase set value "{name}_load"'])
     _text(paths.functions / "runtime" / name / "row.mcfunction", "\n".join(commands))
     _text(paths.functions / "runtime" / name / "done.mcfunction", "\n".join([f'data modify storage lfm:job phase set value "{next_phase}"', "data modify storage lfm:job row set value 0", "data modify storage lfm:job chunk set value 0", "data modify storage lfm:job chunk_row set value 0", "data modify storage lfm:job block set value 0"]))
-    tick = paths.functions / "runtime" / "tick.mcfunction"
+    tick = paths.functions / "runtime" / "_routes.txt"
     lines = tick.read_text(encoding="utf-8").rstrip().splitlines()
     lines.extend([f'execute if data storage lfm:job {{phase:"{name}_load"}} run return run function lfm:runtime/{name}/load', f'execute if data storage lfm:job {{phase:"{name}"}} run return run function lfm:runtime/{name}/row'])
     _text(tick, "\n".join(lines))
@@ -908,19 +887,19 @@ def configure_rope_table_runtime(paths: PackPaths) -> None:
                 "execute in lfm:runtime positioned 0 0 0 run place template lfm:runtime/rope",
                 "execute in lfm:runtime positioned 0 0 0 run data modify storage lfm:rope positions set from entity @e[type=minecraft:marker,tag=lfm.weight_chunk,limit=1,sort=nearest] data.positions",
                 "execute in lfm:runtime run kill @e[type=minecraft:marker,tag=lfm.weight_chunk]",
+                "data modify storage lfm:rope loaded set value 1b",
             ]
         ),
     )
     _text(
         paths.functions / "runtime" / "rope" / "select.mcfunction",
-        "$data modify storage lfm:scratch attn.rope set from storage lfm:rope positions[$(position)]",
+        "\n".join(
+            [
+                "execute unless data storage lfm:rope {loaded:1b} run function lfm:runtime/rope/load",
+                "$data modify storage lfm:scratch attn.rope set from storage lfm:rope positions[$(position)]",
+            ]
+        ),
     )
-    load_function = paths.functions / "load.mcfunction"
-    load_lines = load_function.read_text(encoding="utf-8").rstrip().splitlines()
-    rope_load = "function lfm:runtime/rope/load"
-    if rope_load not in load_lines:
-        load_lines.append(rope_load)
-        _text(load_function, "\n".join(load_lines))
 
 
 def configure_tokenizer_runtime(paths: PackPaths) -> None:
@@ -931,19 +910,19 @@ def configure_tokenizer_runtime(paths: PackPaths) -> None:
                 "execute in lfm:runtime positioned 0 0 0 run place template lfm:runtime/tokenizer",
                 "execute in lfm:runtime positioned 0 0 0 run data modify storage lfm:tokenizer tokens set from entity @e[type=minecraft:marker,tag=lfm.weight_chunk,limit=1,sort=nearest] data.values",
                 "execute in lfm:runtime run kill @e[type=minecraft:marker,tag=lfm.weight_chunk]",
+                "data modify storage lfm:tokenizer loaded set value 1b",
             ]
         ),
     )
     _text(
         paths.functions / "runtime" / "tokenizer" / "lookup.mcfunction",
-        "$data modify storage lfm:job result.piece set from storage lfm:tokenizer tokens[$(token_id)]",
+        "\n".join(
+            [
+                "execute unless data storage lfm:tokenizer {loaded:1b} run function lfm:runtime/tokenizer/load",
+                "$data modify storage lfm:job result.piece set from storage lfm:tokenizer tokens[$(token_id)]",
+            ]
+        ),
     )
-    load_function = paths.functions / "load.mcfunction"
-    load_lines = load_function.read_text(encoding="utf-8").rstrip().splitlines()
-    tokenizer_load = "function lfm:runtime/tokenizer/load"
-    if tokenizer_load not in load_lines:
-        load_lines.append(tokenizer_load)
-        _text(load_function, "\n".join(load_lines))
 
 
 def configure_minecraft_input_runtime(
@@ -963,6 +942,7 @@ def configure_minecraft_input_runtime(
                 "execute in lfm:runtime positioned 0 0 0 run place template lfm:runtime/input_chars",
                 "execute in lfm:runtime positioned 0 0 0 run data modify storage lfm:input_lookup chars set from entity @e[type=minecraft:marker,tag=lfm.weight_chunk,limit=1,sort=nearest] data.values",
                 "execute in lfm:runtime run kill @e[type=minecraft:marker,tag=lfm.weight_chunk]",
+                "data modify storage lfm:input_lookup loaded set value 1b",
             ]
         ),
     )
@@ -971,6 +951,7 @@ def configure_minecraft_input_runtime(
         "\n".join(
             [
                 'execute unless data storage lfm:job {state:"idle"} unless data storage lfm:job {state:"done"} unless data storage lfm:job {state:"cancelled"} run return run function lfm:runtime/input/busy',
+                "execute unless data storage lfm:input_lookup {loaded:1b} run function lfm:runtime/input/load",
                 '$function lfm:runtime/input/start {message:"$(message)",max_tokens:$(max_tokens)}',
             ]
         ),
@@ -1069,14 +1050,6 @@ def configure_minecraft_input_runtime(
                 ]
             ),
         )
-    load_function = paths.functions / "load.mcfunction"
-    load_lines = load_function.read_text(encoding="utf-8").rstrip().splitlines()
-    input_load = "function lfm:runtime/input/load"
-    if input_load not in load_lines:
-        load_lines.append(input_load)
-        _text(load_function, "\n".join(load_lines))
-
-
 def configure_lm_head_runtime(paths: PackPaths, rows: int = 65536) -> None:
     load_function = paths.functions / "load.mcfunction"
     load_lines = load_function.read_text(encoding="utf-8").rstrip().splitlines()
@@ -1292,14 +1265,14 @@ def configure_ffn0_runtime(
     for block in range(32):
         commands: list[str] = []
         for index in range(block * 256, (block + 1) * 256):
-            commands.extend([f"data modify storage lfm:scratch scalar set compute default float lfm:swiglu0/{index:04d}", "data modify storage lfm:scratch ffn0.activated append from storage lfm:scratch scalar"])
+            commands.append(f"data modify storage lfm:scratch ffn0.activated append compute default float lfm:swiglu0/{index:04d}")
         commands.append(f"data modify storage lfm:job block set value {block + 1}")
         if block == 31:
             commands.extend(['data modify storage lfm:job phase set value "ffn_down0_load"', "data modify storage lfm:job row set value 0", "data modify storage lfm:job chunk set value 0", "data modify storage lfm:job chunk_row set value 0"])
         _text(paths.functions / "runtime" / "swiglu0" / f"block_{block}.mcfunction", "\n".join(commands))
     _text(paths.functions / "runtime" / "swiglu0" / "load.mcfunction", "\n".join(["data modify storage lfm:scratch ffn0.activated set value []", "data modify storage lfm:job block set value 0", 'data modify storage lfm:job phase set value "swiglu0_apply"']))
     _text(paths.functions / "runtime" / "swiglu0" / "step.mcfunction", "\n".join(f"execute if data storage lfm:job {{block:{block}}} run function lfm:runtime/swiglu0/block_{block}" for block in range(32)))
-    tick = paths.functions / "runtime" / "tick.mcfunction"
+    tick = paths.functions / "runtime" / "_routes.txt"
     lines = tick.read_text(encoding="utf-8").rstrip().splitlines()
     lines.extend(['execute if data storage lfm:job {phase:"swiglu0"} run return run function lfm:runtime/swiglu0/load', 'execute if data storage lfm:job {phase:"swiglu0_apply"} run return run function lfm:runtime/swiglu0/step'])
     _text(tick, "\n".join(lines))
@@ -1309,7 +1282,7 @@ def configure_ffn0_runtime(
     for block in range(8):
         commands = []
         for index in range(block * 256, (block + 1) * 256):
-            commands.extend([f"data modify storage lfm:scratch scalar set compute default float lfm:ffn_residual0/{index:04d}", "data modify storage lfm:scratch layer0_output append from storage lfm:scratch scalar"])
+            commands.append(f"data modify storage lfm:scratch layer0_output append compute default float lfm:ffn_residual0/{index:04d}")
         commands.append(f"data modify storage lfm:job block set value {block + 1}")
         if block == 7:
             if next_phase is None:
@@ -1319,7 +1292,7 @@ def configure_ffn0_runtime(
         _text(paths.functions / "runtime" / "ffn_residual0" / f"block_{block}.mcfunction", "\n".join(commands))
     _text(paths.functions / "runtime" / "ffn_residual0" / "load.mcfunction", "\n".join(["data modify storage lfm:scratch layer0_output set value []", "data modify storage lfm:job block set value 0", 'data modify storage lfm:job phase set value "ffn_residual0_apply"']))
     _text(paths.functions / "runtime" / "ffn_residual0" / "step.mcfunction", "\n".join(f"execute if data storage lfm:job {{block:{block}}} run function lfm:runtime/ffn_residual0/block_{block}" for block in range(8)))
-    tick = paths.functions / "runtime" / "tick.mcfunction"
+    tick = paths.functions / "runtime" / "_routes.txt"
     lines = tick.read_text(encoding="utf-8").rstrip().splitlines()
     lines.extend(['execute if data storage lfm:job {phase:"ffn_residual0"} run return run function lfm:runtime/ffn_residual0/load', 'execute if data storage lfm:job {phase:"ffn_residual0_apply"} run return run function lfm:runtime/ffn_residual0/step'])
     _text(tick, "\n".join(lines))
@@ -1352,11 +1325,8 @@ def configure_reused_rms_runtime(
     for block in range(8):
         commands: list[str] = []
         for index in range(block * 256, (block + 1) * 256):
-            commands.extend(
-                [
-                    f"data modify storage lfm:scratch scalar set compute default float lfm:rms0/apply/{index:04d}",
-                    "data modify storage lfm:scratch normalized append from storage lfm:scratch scalar",
-                ]
+            commands.append(
+                f"data modify storage lfm:scratch normalized append compute default float lfm:rms0/apply/{index:04d}"
             )
         commands.append(f"data modify storage lfm:job block set value {block + 1}")
         if block == 7:
@@ -1396,10 +1366,8 @@ def configure_reused_shortconv_mix_runtime(
         for index in range(block * 256, (block + 1) * 256):
             commands.extend(
                 [
-                    f"data modify storage lfm:scratch scalar set compute default float lfm:shortconv0_mix/state/{index:04d}",
-                    "data modify storage lfm:scratch shortconv0.conv_state append from storage lfm:scratch scalar",
-                    f"data modify storage lfm:scratch scalar set compute default float lfm:shortconv0_mix/output/{index:04d}",
-                    "data modify storage lfm:scratch shortconv0.mixed append from storage lfm:scratch scalar",
+                    f"data modify storage lfm:scratch shortconv0.conv_state append compute default float lfm:shortconv0_mix/state/{index:04d}",
+                    f"data modify storage lfm:scratch shortconv0.mixed append compute default float lfm:shortconv0_mix/output/{index:04d}",
                 ]
             )
         commands.append(f"data modify storage lfm:job block set value {block + 1}")
@@ -1432,8 +1400,8 @@ def configure_reused_residual_ffn_norm_runtime(
         residual_commands: list[str] = []
         norm_commands: list[str] = []
         for index in range(block * 256, (block + 1) * 256):
-            residual_commands.extend([f"data modify storage lfm:scratch scalar set compute default float lfm:residual0/{index:04d}", "data modify storage lfm:scratch hidden0 append from storage lfm:scratch scalar"])
-            norm_commands.extend([f"data modify storage lfm:scratch scalar set compute default float lfm:ffn_norm0/apply/{index:04d}", "data modify storage lfm:scratch ffn_input0 append from storage lfm:scratch scalar"])
+            residual_commands.append(f"data modify storage lfm:scratch hidden0 append compute default float lfm:residual0/{index:04d}")
+            norm_commands.append(f"data modify storage lfm:scratch ffn_input0 append compute default float lfm:ffn_norm0/apply/{index:04d}")
         residual_commands.append(f"data modify storage lfm:job block set value {block + 1}")
         norm_commands.append(f"data modify storage lfm:job block set value {block + 1}")
         if block == 7:
@@ -1467,7 +1435,7 @@ def configure_reused_swiglu_runtime(paths: PackPaths, name: str, next_phase: str
     for block in range(32):
         commands: list[str] = []
         for index in range(block * 256, (block + 1) * 256):
-            commands.extend([f"data modify storage lfm:scratch scalar set compute default float lfm:swiglu0/{index:04d}", "data modify storage lfm:scratch ffn0.activated append from storage lfm:scratch scalar"])
+            commands.append(f"data modify storage lfm:scratch ffn0.activated append compute default float lfm:swiglu0/{index:04d}")
         commands.append(f"data modify storage lfm:job block set value {block + 1}")
         if block == 31:
             commands.extend([f'data modify storage lfm:job phase set value "{next_phase}"', "data modify storage lfm:job row set value 0", "data modify storage lfm:job chunk set value 0", "data modify storage lfm:job chunk_row set value 0"])
@@ -1487,7 +1455,7 @@ def configure_reused_final_residual_runtime(
     for block in range(8):
         commands: list[str] = []
         for index in range(block * 256, (block + 1) * 256):
-            commands.extend([f"data modify storage lfm:scratch scalar set compute default float lfm:ffn_residual0/{index:04d}", f"data modify storage lfm:scratch {output_path} append from storage lfm:scratch scalar"])
+            commands.append(f"data modify storage lfm:scratch {output_path} append compute default float lfm:ffn_residual0/{index:04d}")
         commands.append(f"data modify storage lfm:job block set value {block + 1}")
         if block == 7:
             if next_phase is None:
@@ -1569,11 +1537,8 @@ def configure_attention_head_norm_runtime(
             ]
         )
         for index in range(64):
-            commands.extend(
-                [
-                    f"data modify storage lfm:scratch scalar set compute default float lfm:attention_head_norm/apply/{index:02d}",
-                    f"data modify storage lfm:scratch {output_path} append from storage lfm:scratch scalar",
-                ]
+            commands.append(
+                f"data modify storage lfm:scratch {output_path} append compute default float lfm:attention_head_norm/apply/{index:02d}"
             )
         commands.append(f"data modify storage lfm:job block set value {head + 1}")
         if head + 1 == heads:
@@ -1630,11 +1595,8 @@ def configure_attention_rope_runtime(
         for index in range(64):
             commands.append(f"data modify storage lfm:scratch attn.head_input append from storage lfm:scratch {input_path}[{head * 64 + index}]")
         for index in range(64):
-            commands.extend(
-                [
-                    f"data modify storage lfm:scratch scalar set compute default float lfm:attention_rope/{index:02d}",
-                    f"data modify storage lfm:scratch {output_path} append from storage lfm:scratch scalar",
-                ]
+            commands.append(
+                f"data modify storage lfm:scratch {output_path} append compute default float lfm:attention_rope/{index:02d}"
             )
         commands.append(f"data modify storage lfm:job block set value {head + 1}")
         if head + 1 == heads:
@@ -1974,7 +1936,7 @@ def configure_attention_layer_runtime(
 
 
 def _append_tick_dispatch(paths: PackPaths, dispatch: list[str]) -> None:
-    tick = paths.functions / "runtime" / "tick.mcfunction"
+    tick = paths.functions / "runtime" / "_routes.txt"
     lines = tick.read_text(encoding="utf-8").rstrip().splitlines()
     lines.extend(dispatch)
     _text(tick, "\n".join(lines))
@@ -2135,25 +2097,58 @@ def _json(path: Path, value: Any) -> None:
 def _text(path: Path, value: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(value.rstrip() + "\n", encoding="utf-8")
-    if path.name == "tick.mcfunction" and path.parent.name == "runtime":
+    if path.name == "_routes.txt" and path.parent.name == "runtime":
         _sync_batched_runtime(path, value)
 
 
-def _sync_batched_runtime(tick_path: Path, value: str) -> None:
-    row_dispatch = [
-        line
-        for line in value.rstrip().splitlines()
-        if " run return run function " in line and line.endswith("/row")
-    ]
-    fast_path = tick_path.with_name("tick_fast.mcfunction")
-    fast_path.write_text(("\n".join(row_dispatch) if row_dispatch else "return 0") + "\n", encoding="utf-8")
+_PHASE_ROUTE = re.compile(
+    r'^execute if data storage lfm:job \{phase:"([a-z0-9_]+)"\} '
+    r'run return run function ([a-z0-9_:/.-]+)$'
+)
 
-    classifier = ['data modify storage lfm:job batchable set value 0b']
-    for line in row_dispatch:
-        phase_match = line.split(" run return run function ", 1)[0].removeprefix("execute if data storage lfm:job ")
-        classifier.append(
-            f"execute if data storage lfm:job {phase_match} run data modify storage lfm:job batchable set value 1b"
+
+def _sync_batched_runtime(routes_path: Path, value: str) -> None:
+    lines = value.rstrip().splitlines()
+    routes: dict[str, str] = {}
+    prefix: list[str] = []
+    for line in lines:
+        match = _PHASE_ROUTE.fullmatch(line)
+        if match is None:
+            prefix.append(line)
+        else:
+            routes[match.group(1)] = match.group(2)
+
+    runtime = routes_path.parent
+    dispatch_dir = runtime / "dispatch"
+    fast_dir = runtime / "dispatch_fast"
+    classify_dir = runtime / "classify"
+    for directory in (dispatch_dir, fast_dir, classify_dir):
+        directory.mkdir(parents=True, exist_ok=True)
+
+    for phase, target in routes.items():
+        is_row = target.endswith("/row")
+        (dispatch_dir / f"{phase}.mcfunction").write_text(
+            f"return run function {target}\n", encoding="utf-8"
         )
-    tick_path.with_name("classify_batch.mcfunction").write_text(
-        "\n".join(classifier) + "\n", encoding="utf-8"
+        (fast_dir / f"{phase}.mcfunction").write_text(
+            (f"return run function {target}" if is_row else "return 0") + "\n",
+            encoding="utf-8",
+        )
+        (classify_dir / f"{phase}.mcfunction").write_text(
+            f"data modify storage lfm:job batchable set value {1 if is_row else 0}b\n",
+            encoding="utf-8",
+        )
+
+    (runtime / "dispatch.mcfunction").write_text(
+        "$return run function lfm:runtime/dispatch/$(phase)\n", encoding="utf-8"
+    )
+    (runtime / "tick_fast.mcfunction").write_text(
+        "$return run function lfm:runtime/dispatch_fast/$(phase)\n", encoding="utf-8"
+    )
+    (runtime / "classify_batch.mcfunction").write_text(
+        "$return run function lfm:runtime/classify/$(phase)\n", encoding="utf-8"
+    )
+    (runtime / "tick.mcfunction").write_text(
+        "\n".join([*prefix, "function lfm:runtime/dispatch with storage lfm:job"]) + "\n",
+        encoding="utf-8",
     )

@@ -3,6 +3,7 @@ import tempfile
 from pathlib import Path
 
 from llmcf.generator import (
+    DEFAULT_STEPS_PER_TICK,
     PackPaths,
     configure_bos_embedding_runtime,
     configure_rms0_runtime,
@@ -16,6 +17,8 @@ from llmcf.generator import (
     configure_generation_runtime,
     configure_prefill_runtime,
     configure_tokenizer_runtime,
+    configure_rope_table_runtime,
+    configure_minecraft_input_runtime,
     configure_token_embedding_runtime,
     generate_kernel_pack,
 )
@@ -32,6 +35,16 @@ from llmcf.providers import (
     shortconv_state_provider,
     swiglu_provider,
 )
+
+
+def count_storage_providers(value):
+    if isinstance(value, dict):
+        return int(value.get("type") == "minecraft:storage") + sum(
+            count_storage_providers(child) for child in value.values()
+        )
+    if isinstance(value, list):
+        return sum(count_storage_providers(child) for child in value)
+    return 0
 
 
 class ProviderTests(unittest.TestCase):
@@ -57,8 +70,11 @@ class ProviderTests(unittest.TestCase):
             tick = (paths.functions / "tick.mcfunction").read_text().splitlines()
             fast = (paths.functions / "runtime" / "tick_fast.mcfunction").read_text()
         self.assertEqual(tick.count('execute if data storage lfm:job {state:"running"} run function lfm:runtime/tick'), 1)
-        self.assertEqual(sum("runtime/tick_fast" in line for line in tick), 31)
-        self.assertEqual(fast, "return 0\n")
+        self.assertEqual(
+            sum("runtime/tick_fast with storage lfm:job" in line for line in tick),
+            DEFAULT_STEPS_PER_TICK - 1,
+        )
+        self.assertEqual(fast, "$return run function lfm:runtime/dispatch_fast/$(phase)\n")
 
     def test_only_matrix_rows_are_batched(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -67,11 +83,15 @@ class ProviderTests(unittest.TestCase):
             configure_rms0_runtime(paths, next_phase="shortconv0_in_load")
             configure_shortconv0_in_runtime(paths)
             fast = (paths.functions / "runtime" / "tick_fast.mcfunction").read_text()
-            classifier = (paths.functions / "runtime" / "classify_batch.mcfunction").read_text()
-        self.assertIn("lfm:runtime/shortconv0_in/row", fast)
-        self.assertNotIn("lfm:runtime/shortconv0_in/load", fast)
-        self.assertNotIn("lfm:runtime/rms0/step", fast)
-        self.assertIn('{phase:"shortconv0_in"}', classifier)
+            row = (paths.functions / "runtime" / "dispatch_fast" / "shortconv0_in.mcfunction").read_text()
+            load = (paths.functions / "runtime" / "dispatch_fast" / "shortconv0_in_load.mcfunction").read_text()
+            rms = (paths.functions / "runtime" / "dispatch_fast" / "rms0_apply.mcfunction").read_text()
+            classifier = (paths.functions / "runtime" / "classify" / "shortconv0_in.mcfunction").read_text()
+        self.assertIn("dispatch_fast/$(phase)", fast)
+        self.assertIn("lfm:runtime/shortconv0_in/row", row)
+        self.assertEqual(load, "return 0\n")
+        self.assertEqual(rms, "return 0\n")
+        self.assertIn("batchable set value 1b", classifier)
 
     def test_tick_batch_size_must_be_positive(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -107,6 +127,14 @@ class ProviderTests(unittest.TestCase):
         self.assertIn("weight.qs[7]", high)
         self.assertIn("minecraft:floor_div", high)
 
+    def test_q4_dot_factors_block_scales(self):
+        provider = quant_dot_provider("Q4_0", 256)
+        self.assertEqual(count_storage_providers(provider), 521)
+
+    def test_q6_dot_factors_tensor_and_lane_scales(self):
+        provider = quant_dot_provider("Q6_K", 256)
+        self.assertEqual(count_storage_providers(provider), 786)
+
     def test_q6_value_has_no_activation_dependency(self):
         provider = repr(q6k_value(255))
         self.assertIn("weight.qh[15]", provider)
@@ -123,7 +151,8 @@ class ProviderTests(unittest.TestCase):
             append = (paths.functions / "runtime" / "embedding" / "append_block.mcfunction").read_text()
             final_block = (paths.functions / "runtime" / "embedding" / "block_7.mcfunction").read_text()
         self.assertNotIn("append set compute", append)
-        self.assertIn("activation append from storage lfm:scratch scalar", append)
+        self.assertIn("activation append compute default float", append)
+        self.assertNotIn("lfm:scratch scalar", append)
         self.assertNotIn("data merge storage lfm:job result", final_block)
 
     def test_rms_providers(self):
@@ -139,9 +168,10 @@ class ProviderTests(unittest.TestCase):
             configure_bos_embedding_runtime(paths, total_work=4096, next_phase="rms0_load")
             configure_rms0_runtime(paths)
             block = (paths.functions / "runtime" / "rms0" / "block_0.mcfunction").read_text()
-            tick = (paths.functions / "runtime" / "tick.mcfunction").read_text()
-        self.assertEqual(block.count(" set compute "), 256)
-        self.assertIn('phase:"rms0_load"', tick)
+            dispatch = (paths.functions / "runtime" / "dispatch" / "rms0_load.mcfunction").read_text()
+        self.assertEqual(block.count(" append compute "), 256)
+        self.assertNotIn("lfm:scratch scalar", block)
+        self.assertIn("lfm:runtime/rms0/load", dispatch)
 
     def test_shortconv_matvec_runtime_shape(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -151,8 +181,10 @@ class ProviderTests(unittest.TestCase):
             configure_shortconv0_in_runtime(paths)
             row = (paths.functions / "runtime" / "shortconv0_in" / "row.mcfunction").read_text()
             loader = (paths.functions / "runtime" / "shortconv0_in" / "load.mcfunction").read_text()
+            loader_count = len(list((paths.functions / "runtime" / "shortconv0_in" / "load").glob("*.mcfunction")))
         self.assertEqual(row.count("row_acc set compute"), 8)
-        self.assertEqual(loader.count("load_"), 24)
+        self.assertIn("load_selected with storage lfm:job", loader)
+        self.assertEqual(loader_count, 24)
         self.assertIn("shortconv0.in_proj set value []", loader)
 
     def test_shortconv_mix_layout(self):
@@ -172,7 +204,8 @@ class ProviderTests(unittest.TestCase):
             configure_bos_embedding_runtime(paths)
             configure_shortconv0_mix_runtime(paths)
             block = (paths.functions / "runtime" / "shortconv0_mix" / "block_0.mcfunction").read_text()
-        self.assertEqual(block.count(" set compute "), 512)
+        self.assertEqual(block.count(" append compute "), 512)
+        self.assertNotIn("lfm:scratch scalar", block)
 
     def test_ffn_gate_runtime_shape(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -183,8 +216,10 @@ class ProviderTests(unittest.TestCase):
             )
             row = (paths.functions / "runtime" / "ffn_gate0" / "row.mcfunction").read_text()
             loader = (paths.functions / "runtime" / "ffn_gate0" / "load.mcfunction").read_text()
+            loader_count = len(list((paths.functions / "runtime" / "ffn_gate0" / "load").glob("*.mcfunction")))
         self.assertEqual(row.count("row_acc set compute"), 8)
-        self.assertEqual(loader.count("load_"), 32)
+        self.assertIn("load_selected with storage lfm:job", loader)
+        self.assertEqual(loader_count, 32)
 
     def test_ffn_down_runtime_shape(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -195,8 +230,10 @@ class ProviderTests(unittest.TestCase):
             )
             row = (paths.functions / "runtime" / "ffn_down0" / "row.mcfunction").read_text()
             loader = (paths.functions / "runtime" / "ffn_down0" / "load.mcfunction").read_text()
+            loader_count = len(list((paths.functions / "runtime" / "ffn_down0" / "load").glob("*.mcfunction")))
         self.assertEqual(row.count("row_acc set compute"), 32)
-        self.assertEqual(loader.count("load_"), 32)
+        self.assertIn("load_selected with storage lfm:job", loader)
+        self.assertEqual(loader_count, 32)
         self.assertIn("chunk_row:64", row)
 
     def test_swiglu_provider_uses_pow_and_both_inputs(self):
@@ -212,7 +249,7 @@ class ProviderTests(unittest.TestCase):
             configure_shortconv_layer_runtime(paths, 1)
             float_after = len(list(paths.float_providers.rglob("*.json")))
             row = (paths.functions / "runtime" / "layer1_shortconv_in" / "row.mcfunction").read_text()
-            loader = (paths.functions / "runtime" / "layer1_shortconv_in" / "load_00.mcfunction").read_text()
+            loader = (paths.functions / "runtime" / "layer1_shortconv_in" / "load" / "0.mcfunction").read_text()
             final = (paths.functions / "runtime" / "layer1_ffn_residual" / "block_7.mcfunction").read_text()
             mix_load = (paths.functions / "runtime" / "layer1_shortconv_mix" / "load.mcfunction").read_text()
             mix_final = (paths.functions / "runtime" / "layer1_shortconv_mix" / "block_7.mcfunction").read_text()
@@ -292,7 +329,7 @@ class ProviderTests(unittest.TestCase):
             next_token = (paths.functions / "runtime" / "prefill" / "next.mcfunction").read_text()
             api = (paths.functions / "api" / "start_prompt.mcfunction").read_text()
             append_api = (paths.functions / "api" / "append_prompt.mcfunction").read_text()
-            tick = (paths.functions / "runtime" / "tick.mcfunction").read_text()
+            dispatch = (paths.functions / "runtime" / "dispatch" / "prefill_token_complete.mcfunction").read_text()
         self.assertIn("queue[0] run return run function lfm:runtime/prefill/next", complete)
         self.assertIn('phase set value "final_norm_load"', complete)
         self.assertIn("cache position set compute", next_token)
@@ -302,7 +339,7 @@ class ProviderTests(unittest.TestCase):
         self.assertIn("#prefill_length", api)
         self.assertIn("cache position", append_api)
         self.assertIn("function lfm:api/continue", append_api)
-        self.assertIn('phase:"prefill_token_complete"', tick)
+        self.assertIn("lfm:runtime/prefill/token_complete", dispatch)
 
     def test_tokenizer_lookup_uses_dynamic_macro_index(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -311,12 +348,24 @@ class ProviderTests(unittest.TestCase):
             lookup = (paths.functions / "runtime" / "tokenizer" / "lookup.mcfunction").read_text()
             loader = (paths.functions / "runtime" / "tokenizer" / "load.mcfunction").read_text()
             load = (paths.functions / "load.mcfunction").read_text()
-        self.assertEqual(
-            lookup,
-            "$data modify storage lfm:job result.piece set from storage lfm:tokenizer tokens[$(token_id)]\n",
-        )
+        self.assertIn("unless data storage lfm:tokenizer {loaded:1b}", lookup)
+        self.assertIn("tokens[$(token_id)]", lookup)
         self.assertIn("data.values", loader)
-        self.assertIn("function lfm:runtime/tokenizer/load", load)
+        self.assertIn("loaded set value 1b", loader)
+        self.assertNotIn("function lfm:runtime/tokenizer/load", load)
+
+    def test_large_lookup_tables_are_loaded_lazily(self):
+        with tempfile.TemporaryDirectory() as directory:
+            paths = generate_kernel_pack(directory, clean=True, kernel_widths=(256,))
+            configure_rope_table_runtime(paths)
+            configure_minecraft_input_runtime(paths, [6], [7])
+            load = (paths.functions / "load.mcfunction").read_text()
+            rope_select = (paths.functions / "runtime" / "rope" / "select.mcfunction").read_text()
+            chat = (paths.functions / "api" / "chat.mcfunction").read_text()
+        self.assertNotIn("runtime/rope/load", load)
+        self.assertNotIn("runtime/input/load", load)
+        self.assertIn("unless data storage lfm:rope {loaded:1b}", rope_select)
+        self.assertIn("unless data storage lfm:input_lookup {loaded:1b}", chat)
 
     def test_token_embedding_selects_shared_lm_head_row(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -330,9 +379,11 @@ class ProviderTests(unittest.TestCase):
             api = (paths.functions / "api" / "start_token.mcfunction").read_text()
             continuation = (paths.functions / "api" / "continue.mcfunction").read_text()
             block_index = (paths.int_providers / "token_embedding" / "block_index.json").read_text()
-            load255 = (paths.functions / "runtime" / "token_embedding" / "load_255.mcfunction").read_text()
+            load_selected = (paths.functions / "runtime" / "token_embedding" / "load_selected.mcfunction").read_text()
+            load255 = (paths.functions / "runtime" / "token_embedding" / "load" / "255.mcfunction").read_text()
         self.assertIn("token_embedding/chunk", prepare)
-        self.assertEqual(loader.count("load_"), 256)
+        self.assertIn("load_selected with storage lfm:job", loader)
+        self.assertIn("load/$(chunk)", load_selected)
         self.assertIn("lm_head/255", load255)
         self.assertIn("embedding.blocks[$(index)]", selected)
         self.assertIn("block_index", step)

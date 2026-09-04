@@ -47,7 +47,8 @@ class TokenizerTests(unittest.TestCase):
             load = (paths.functions / "load.mcfunction").read_text(encoding="utf-8")
         self.assertIn("$(message)", api)
         self.assertIn('chars."$(char)"', lookup)
-        self.assertIn("runtime/input/load", load)
+        self.assertIn("runtime/input/load", api)
+        self.assertNotIn("runtime/input/load", load)
 
 
 if __name__ == "__main__":

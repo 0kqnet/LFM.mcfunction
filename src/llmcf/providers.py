@@ -103,6 +103,35 @@ def q4_0_term(
     return mul(float_storage(f"{activation_path}[{activation_offset + position}]"), weight)
 
 
+def q4_0_dot_provider(
+    width: int = 256,
+    include_accumulator: bool = True,
+    activation_path: str = "activation",
+    activation_offset: int = 0,
+) -> dict[str, Any]:
+    """Evaluate Q4_0 blocks while loading each block scale only once."""
+    if width not in (32, 64, 128, 256):
+        raise ValueError("kernel width must be 32, 64, 128, or 256")
+    blocks: list[Provider] = []
+    for block_start in range(0, width, 32):
+        terms: list[Provider] = []
+        for position in range(block_start, block_start + 32):
+            block, local = divmod(position, 32)
+            lane = local % 16
+            packed = packed_byte("weight.qs", block * 16 + lane)
+            nibble = floor_mod(floor_div(packed, 16) if local >= 16 else packed, 16)
+            quant = from_int(int_sub(nibble, 8))
+            terms.append(
+                mul(
+                    float_storage(f"{activation_path}[{activation_offset + position}]"),
+                    quant,
+                )
+            )
+        blocks.append(mul(float_storage(f"weight.d[{block_start // 32}]"), add(*terms)))
+    result = add(*blocks)
+    return add(float_storage("row_acc"), result) if include_accumulator else result
+
+
 def q2k_quant(position: int) -> dict[str, Any]:
     if not 0 <= position < 256:
         raise ValueError(position)
@@ -188,6 +217,46 @@ def q6k_value(position: int) -> dict[str, Any]:
     )
 
 
+def q6k_dot_provider(
+    width: int = 256,
+    include_accumulator: bool = True,
+    activation_path: str = "activation",
+    activation_offset: int = 0,
+) -> dict[str, Any]:
+    """Evaluate Q6_K with the tensor and 16-lane scales factored out."""
+    if width not in (32, 64, 128, 256):
+        raise ValueError("kernel width must be 32, 64, 128, or 256")
+    scale_groups: list[Provider] = []
+    for scale_index in range(16):
+        terms: list[Provider] = []
+        for position in range(width):
+            half, local = divmod(position, 128)
+            segment, lane = divmod(local, 32)
+            if half * 8 + lane // 16 + segment * 2 != scale_index:
+                continue
+            ql_index = half * 64 + lane + (32 if segment in (1, 3) else 0)
+            ql_byte = packed_byte("weight.ql", ql_index)
+            low = floor_mod(floor_div(ql_byte, 16 if segment >= 2 else 1), 16)
+            qh_byte = packed_byte("weight.qh", half * 32 + lane)
+            high = floor_mod(floor_div(qh_byte, 1 << (segment * 2)), 4)
+            quant = from_int(int_sub(int_add(low, int_mul(high, 16)), 32))
+            terms.append(
+                mul(
+                    float_storage(f"{activation_path}[{activation_offset + position}]"),
+                    quant,
+                )
+            )
+        if terms:
+            scale_groups.append(
+                mul(
+                    from_int(int_storage(f"weight.scales[{scale_index}]")),
+                    add(*terms),
+                )
+            )
+    result = mul(float_storage("weight.d"), add(*scale_groups))
+    return add(float_storage("row_acc"), result) if include_accumulator else result
+
+
 def q6k_term(position: int, activation_path: str = "activation", activation_offset: int = 0) -> dict[str, Any]:
     return mul(float_storage(f"{activation_path}[{activation_offset + position}]"), q6k_value(position))
 
@@ -195,11 +264,13 @@ def q6k_term(position: int, activation_path: str = "activation", activation_offs
 def quant_dot_provider(kind: str, width: int = 256, include_accumulator: bool = True, activation_path: str = "activation", activation_offset: int = 0) -> dict[str, Any]:
     if width not in (32, 64, 128, 256):
         raise ValueError("kernel width must be 32, 64, 128, or 256")
+    if kind == "Q4_0":
+        return q4_0_dot_provider(width, include_accumulator, activation_path, activation_offset)
+    if kind == "Q6_K":
+        return q6k_dot_provider(width, include_accumulator, activation_path, activation_offset)
     term_factory = {
-        "Q4_0": q4_0_term,
         "Q2_K": q2k_term,
         "Q3_K": q3k_term,
-        "Q6_K": q6k_term,
     }.get(kind)
     if term_factory is None:
         raise ValueError(f"unsupported quant type: {kind}")

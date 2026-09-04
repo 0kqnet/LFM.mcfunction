@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import math
 from pathlib import Path
+import re
 import struct
 
 from .generator import (
@@ -129,8 +130,8 @@ def compile_model(
     lock_path: str | Path,
     blocks_per_chunk: int = 2048,
 ) -> dict:
-    if blocks_per_chunk <= 0:
-        raise ValueError("blocks_per_chunk must be positive")
+    if blocks_per_chunk != 2048:
+        raise ValueError("the runtime format requires exactly 2048 quant blocks per structure")
     source = Path(model_path)
     lock = json.loads(Path(lock_path).read_text(encoding="utf-8"))
     _validate_locked_file(source, lock)
@@ -138,39 +139,10 @@ def compile_model(
     _validate_model(model)
     paths = generate_kernel_pack(destination, clean=True, kernel_widths=(256,))
 
-    chunks: list[dict] = []
+    tensor_types = {tensor.name: tensor.type_name for tensor in model.tensors}
     tensor_entries: list[dict] = []
-    chunk_index = 0
+    structure_count = 0
     bos_blocks: list[Q6KBlock] | None = None
-    rms0_values: tuple[float, ...] | None = None
-    shortconv0_chunk_count = 0
-    shortconv0_conv_values: tuple[float, ...] | None = None
-    shortconv0_out_chunk_count = 0
-    ffn_norm0_values: tuple[float, ...] | None = None
-    ffn0_chunk_counts = {"gate": 0, "up": 0, "down": 0}
-    ffn0_tensor_parts = {
-        "blk.0.ffn_gate.weight": "gate",
-        "blk.0.ffn_up.weight": "up",
-        "blk.0.ffn_down.weight": "down",
-    }
-    layer1_float_values: dict[str, tuple[float, ...]] = {}
-    layer1_chunk_counts = {"shortconv_in": 0, "shortconv_out": 0, "ffn_gate": 0, "ffn_up": 0, "ffn_down": 0}
-    layer1_tensor_parts = {
-        "blk.1.shortconv.in_proj.weight": "shortconv_in",
-        "blk.1.shortconv.out_proj.weight": "shortconv_out",
-        "blk.1.ffn_gate.weight": "ffn_gate",
-        "blk.1.ffn_up.weight": "ffn_up",
-        "blk.1.ffn_down.weight": "ffn_down",
-    }
-    layer2_float_values: dict[str, tuple[float, ...]] = {}
-    layer2_chunk_counts = {"attn_v": 0, "attn_out": 0, "ffn_gate": 0, "ffn_up": 0, "ffn_down": 0}
-    layer2_tensor_parts = {
-        "blk.2.attn_v.weight": "attn_v",
-        "blk.2.attn_output.weight": "attn_out",
-        "blk.2.ffn_gate.weight": "ffn_gate",
-        "blk.2.ffn_up.weight": "ffn_up",
-        "blk.2.ffn_down.weight": "ffn_down",
-    }
     with source.open("rb") as handle:
         for tensor_index, tensor in enumerate(model.tensors):
             print(
@@ -178,14 +150,13 @@ def compile_model(
                 f"{tensor.type_name:4} {tensor.name} {tensor.dimensions}",
                 flush=True,
             )
-            entry = {
+            runtime_path = _runtime_tensor_path(tensor.name, tensor.type_name)
+            entry: dict = {
                 "name": tensor.name,
                 "type": tensor.type_name,
                 "dimensions": list(tensor.dimensions),
                 "elements": tensor.elements,
-                "input_width": tensor.dimensions[0],
-                "rows": tensor.elements // tensor.dimensions[0],
-                "chunks": [],
+                "runtime_path": runtime_path,
             }
             if tensor.type_name == "F32":
                 handle.seek(model.data_offset + tensor.offset)
@@ -193,48 +164,27 @@ def compile_model(
                 if len(raw) != tensor.elements * 4:
                     raise EOFError(tensor.name)
                 values = struct.unpack(f"<{tensor.elements}f", raw)
-                if tensor.name == "blk.0.attn_norm.weight":
-                    rms0_values = values
-                if tensor.name == "blk.0.shortconv.conv.weight":
-                    shortconv0_conv_values = values
-                if tensor.name == "blk.0.ffn_norm.weight":
-                    ffn_norm0_values = values
-                if tensor.name in {
-                    "blk.1.attn_norm.weight",
-                    "blk.1.shortconv.conv.weight",
-                    "blk.1.ffn_norm.weight",
-                }:
-                    layer1_float_values[tensor.name] = values
-                if tensor.name in {"blk.2.attn_norm.weight", "blk.2.ffn_norm.weight"}:
-                    layer2_float_values[tensor.name] = values
-                resource = f"lfm:weights/{chunk_index:05d}"
                 write_float_tensor(
-                    paths.structures / "weights" / f"{chunk_index:05d}.nbt",
+                    paths.structures / "runtime" / f"{runtime_path}.nbt",
                     tensor.name,
                     values,
-                    chunk_index,
+                    0x10000 + tensor_index,
                 )
-                chunk = {
-                    "index": chunk_index,
-                    "resource": resource,
-                    "tensor": tensor.name,
-                    "type": "F32",
-                    "first_value": 0,
-                    "value_count": tensor.elements,
-                }
-                chunks.append(chunk)
-                entry["chunks"].append(chunk_index)
-                chunk_index += 1
+                entry["structure_count"] = 1
+                structure_count += 1
             elif tensor.type_name in QUANT_LAYOUTS:
                 if tensor.elements % 256:
                     raise ValueError(f"quant tensor is not QK_K-aligned: {tensor.name}")
                 block_bytes, block_class = QUANT_LAYOUTS[tensor.type_name]
                 total_blocks = tensor.elements // 256
+                if total_blocks % blocks_per_chunk:
+                    raise ValueError(f"quant tensor is not structure-aligned: {tensor.name}")
                 handle.seek(model.data_offset + tensor.offset)
-                for first_block in range(0, total_blocks, blocks_per_chunk):
-                    count = min(blocks_per_chunk, total_blocks - first_block)
-                    raw = handle.read(count * block_bytes)
-                    if len(raw) != count * block_bytes:
+                chunk_count = total_blocks // blocks_per_chunk
+                for chunk_index in range(chunk_count):
+                    first_block = chunk_index * blocks_per_chunk
+                    raw = handle.read(blocks_per_chunk * block_bytes)
+                    if len(raw) != blocks_per_chunk * block_bytes:
                         raise EOFError(f"{tensor.name} block {first_block}")
                     blocks = [
                         block_class.from_bytes(raw[offset : offset + block_bytes])
@@ -242,119 +192,26 @@ def compile_model(
                     ]
                     if tensor.name == "token_embd.weight" and first_block == 0:
                         bos_blocks = list(blocks[8:16])
-                    resource = f"lfm:weights/{chunk_index:05d}"
                     write_quant_chunk(
-                        paths.structures / "weights" / f"{chunk_index:05d}.nbt",
+                        paths.structures / "runtime" / runtime_path / f"{chunk_index:03d}.nbt",
                         tensor.name,
                         first_block,
                         blocks,
                     )
-                    if tensor.name == "blk.0.shortconv.in_proj.weight":
-                        write_quant_chunk(
-                            paths.structures / "runtime" / "shortconv0_in" / f"{shortconv0_chunk_count:03d}.nbt",
-                            tensor.name,
-                            first_block,
-                            blocks,
-                        )
-                        shortconv0_chunk_count += 1
-                    if tensor.name == "blk.0.shortconv.out_proj.weight":
-                        write_quant_chunk(paths.structures / "runtime" / "shortconv0_out" / f"{shortconv0_out_chunk_count:03d}.nbt", tensor.name, first_block, blocks)
-                        shortconv0_out_chunk_count += 1
-                    if tensor.name in ffn0_tensor_parts:
-                        part = ffn0_tensor_parts[tensor.name]
-                        write_quant_chunk(
-                            paths.structures / "runtime" / f"ffn_{part}0" / f"{ffn0_chunk_counts[part]:03d}.nbt",
-                            tensor.name,
-                            first_block,
-                            blocks,
-                        )
-                        ffn0_chunk_counts[part] += 1
-                    if tensor.name in layer1_tensor_parts:
-                        part = layer1_tensor_parts[tensor.name]
-                        write_quant_chunk(
-                            paths.structures / "runtime" / "layers" / "001" / part / f"{layer1_chunk_counts[part]:03d}.nbt",
-                            tensor.name,
-                            first_block,
-                            blocks,
-                        )
-                        layer1_chunk_counts[part] += 1
-                    if tensor.name in layer2_tensor_parts:
-                        part = layer2_tensor_parts[tensor.name]
-                        write_quant_chunk(
-                            paths.structures / "runtime" / "layers" / "002" / part / f"{layer2_chunk_counts[part]:03d}.nbt",
-                            tensor.name,
-                            first_block,
-                            blocks,
-                        )
-                        layer2_chunk_counts[part] += 1
-                    chunk = {
-                        "index": chunk_index,
-                        "resource": resource,
-                        "tensor": tensor.name,
-                        "type": tensor.type_name,
-                        "first_block": first_block,
-                        "block_count": count,
-                    }
-                    chunks.append(chunk)
-                    entry["chunks"].append(chunk_index)
-                    chunk_index += 1
+                entry["structure_count"] = chunk_count
+                structure_count += chunk_count
             else:
                 raise ValueError(f"unsupported tensor type {tensor.type_name}: {tensor.name}")
             tensor_entries.append(entry)
 
     if bos_blocks is None or len(bos_blocks) != 8:
         raise ValueError("could not extract BOS embedding row")
-    if rms0_values is None or len(rms0_values) != 2048:
-        raise ValueError("could not extract Layer 0 RMSNorm weights")
-    if shortconv0_chunk_count != 24:
-        raise ValueError(f"unexpected Layer 0 ShortConv chunk count: {shortconv0_chunk_count}")
-    if shortconv0_conv_values is None or len(shortconv0_conv_values) != 6144:
-        raise ValueError("could not extract Layer 0 ShortConv kernel")
-    if shortconv0_out_chunk_count != 8:
-        raise ValueError(f"unexpected Layer 0 ShortConv output chunk count: {shortconv0_out_chunk_count}")
-    if ffn_norm0_values is None or len(ffn_norm0_values) != 2048:
-        raise ValueError("could not extract Layer 0 FFN norm")
-    for part, count in ffn0_chunk_counts.items():
-        if count != 32:
-            raise ValueError(f"unexpected Layer 0 FFN {part} chunk count: {count}")
-    expected_layer1_chunks = {"shortconv_in": 24, "shortconv_out": 8, "ffn_gate": 32, "ffn_up": 32, "ffn_down": 32}
-    for part, expected_count in expected_layer1_chunks.items():
-        if layer1_chunk_counts[part] != expected_count:
-            raise ValueError(f"unexpected Layer 1 {part} chunk count: {layer1_chunk_counts[part]}")
-    expected_layer1_float_lengths = {
-        "blk.1.attn_norm.weight": 2048,
-        "blk.1.shortconv.conv.weight": 6144,
-        "blk.1.ffn_norm.weight": 2048,
-    }
-    for tensor_name, expected_length in expected_layer1_float_lengths.items():
-        if len(layer1_float_values.get(tensor_name, ())) != expected_length:
-            raise ValueError(f"could not extract {tensor_name}")
-    expected_layer2_chunks = {"attn_v": 2, "attn_out": 8, "ffn_gate": 32, "ffn_up": 32, "ffn_down": 32}
-    for part, expected_count in expected_layer2_chunks.items():
-        if layer2_chunk_counts[part] != expected_count:
-            raise ValueError(f"unexpected Layer 2 {part} chunk count: {layer2_chunk_counts[part]}")
-    for tensor_name in ("blk.2.attn_norm.weight", "blk.2.ffn_norm.weight"):
-        if len(layer2_float_values.get(tensor_name, ())) != 2048:
-            raise ValueError(f"could not extract {tensor_name}")
     write_quant_chunk(
         paths.structures / "runtime" / "bos_embedding.nbt",
         "token_embd.weight",
         8,
         bos_blocks,
     )
-    write_float_tensor(
-        paths.structures / "runtime" / "rms0_weight.nbt",
-        "blk.0.attn_norm.weight",
-        rms0_values,
-        0x10000,
-    )
-    write_float_tensor(paths.structures / "runtime" / "shortconv0_conv.nbt", "blk.0.shortconv.conv.weight", shortconv0_conv_values, 0x10001)
-    write_float_tensor(paths.structures / "runtime" / "ffn_norm0_weight.nbt", "blk.0.ffn_norm.weight", ffn_norm0_values, 0x10002)
-    write_float_tensor(paths.structures / "runtime" / "layers" / "001" / "attn_norm.nbt", "blk.1.attn_norm.weight", layer1_float_values["blk.1.attn_norm.weight"], 0x10100)
-    write_float_tensor(paths.structures / "runtime" / "layers" / "001" / "shortconv_conv.nbt", "blk.1.shortconv.conv.weight", layer1_float_values["blk.1.shortconv.conv.weight"], 0x10101)
-    write_float_tensor(paths.structures / "runtime" / "layers" / "001" / "ffn_norm.nbt", "blk.1.ffn_norm.weight", layer1_float_values["blk.1.ffn_norm.weight"], 0x10102)
-    write_float_tensor(paths.structures / "runtime" / "layers" / "002" / "attn_norm.nbt", "blk.2.attn_norm.weight", layer2_float_values["blk.2.attn_norm.weight"], 0x10200)
-    write_float_tensor(paths.structures / "runtime" / "layers" / "002" / "ffn_norm.nbt", "blk.2.ffn_norm.weight", layer2_float_values["blk.2.ffn_norm.weight"], 0x10201)
     total_work = (
         4096
         + 2048 * 6144
@@ -374,8 +231,76 @@ def compile_model(
     configure_shortconv0_out_runtime(paths, next_phase="residual0_load", kind=tensor_types["blk.0.shortconv.out_proj.weight"])
     configure_residual_ffn_norm0_runtime(paths, next_phase="ffn_gate0_load")
     configure_ffn0_runtime(paths, next_phase="layer1_attn_norm_load", gate_kind=tensor_types["blk.0.ffn_gate.weight"], up_kind=tensor_types["blk.0.ffn_up.weight"], down_kind=tensor_types["blk.0.ffn_down.weight"])
-    configure_shortconv_layer_runtime(paths, 1, next_phase="layer2_attn_norm_load", short_in_kind=tensor_types["blk.1.shortconv.in_proj.weight"], short_out_kind=tensor_types["blk.1.shortconv.out_proj.weight"], gate_kind=tensor_types["blk.1.ffn_gate.weight"], up_kind=tensor_types["blk.1.ffn_up.weight"], down_kind=tensor_types["blk.1.ffn_down.weight"])
-    configure_attention_layer_runtime(paths, 2, key_kind=tensor_types["blk.2.attn_k.weight"], value_kind=tensor_types["blk.2.attn_v.weight"], query_kind=tensor_types["blk.2.attn_q.weight"], output_kind=tensor_types["blk.2.attn_output.weight"], gate_kind=tensor_types["blk.2.ffn_gate.weight"], up_kind=tensor_types["blk.2.ffn_up.weight"], down_kind=tensor_types["blk.2.ffn_down.weight"])
+    kv_heads = model.metadata["lfm2.attention.head_count_kv"]
+    wrote_attention_providers = False
+    for layer in range(1, 16):
+        next_phase = f"layer{layer + 1}_attn_norm_load" if layer < 15 else "prefill_token_complete"
+        common = {
+            "next_phase": next_phase,
+            "gate_kind": tensor_types[f"blk.{layer}.ffn_gate.weight"],
+            "up_kind": tensor_types[f"blk.{layer}.ffn_up.weight"],
+            "down_kind": tensor_types[f"blk.{layer}.ffn_down.weight"],
+        }
+        if kv_heads[layer] == 0:
+            configure_shortconv_layer_runtime(
+                paths,
+                layer,
+                short_in_kind=tensor_types[f"blk.{layer}.shortconv.in_proj.weight"],
+                short_out_kind=tensor_types[f"blk.{layer}.shortconv.out_proj.weight"],
+                **common,
+            )
+        else:
+            configure_attention_layer_runtime(
+                paths,
+                layer,
+                write_attention_providers=not wrote_attention_providers,
+                key_kind=tensor_types[f"blk.{layer}.attn_k.weight"],
+                value_kind=tensor_types[f"blk.{layer}.attn_v.weight"],
+                query_kind=tensor_types[f"blk.{layer}.attn_q.weight"],
+                output_kind=tensor_types[f"blk.{layer}.attn_output.weight"],
+                **common,
+            )
+            wrote_attention_providers = True
+
+    vocabulary = model.metadata["tokenizer.ggml.tokens"]
+    token_types = model.metadata["tokenizer.ggml.token_type"]
+    write_string_table(
+        paths.structures / "runtime" / "tokenizer.nbt",
+        "tokenizer.ggml.tokens.display",
+        display_vocabulary(vocabulary, token_types),
+        0x12001,
+    )
+    character_table = character_byte_token_table(vocabulary)
+    write_character_token_table(paths.structures / "runtime" / "input_chars.nbt", character_table, 0x12003)
+    rope_base = float(model.metadata["lfm2.rope.freq_base"])
+    rope_cos: list[list[float]] = []
+    rope_sin: list[list[float]] = []
+    for position in range(256):
+        angles = [position / (rope_base ** ((2 * lane) / 64)) for lane in range(32)]
+        rope_cos.append([math.cos(angle) for angle in angles])
+        rope_sin.append([math.sin(angle) for angle in angles])
+    write_rope_table(paths.structures / "runtime" / "rope.nbt", rope_cos, rope_sin, 0x12002)
+    configure_final_norm_runtime(paths)
+    configure_tokenizer_runtime(paths)
+    prefix_tokens, suffix_tokens = _chat_wrapper_tokens(vocabulary)
+    configure_minecraft_input_runtime(paths, prefix_tokens, suffix_tokens)
+    configure_rope_table_runtime(paths)
+    configure_lm_head_runtime(paths, rows=len(vocabulary))
+    configure_token_embedding_runtime(paths, vocab_size=len(vocabulary), next_phase="rms0_load")
+    configure_generation_runtime(paths)
+    configure_prefill_runtime(paths)
+
+    tokenizer_manifest = {
+        "model_sha256": lock["sha256"],
+        "method": "reversible_character_tokens_with_utf8_byte_fallback",
+        "supported_characters": len(character_table),
+        "max_input_characters": 64,
+        "max_context_tokens": 256,
+    }
+    (paths.root / "minecraft-input-tokenizer.json").write_text(
+        json.dumps(tokenizer_manifest, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
 
     manifest = {
         "schema": 1,
@@ -389,15 +314,70 @@ def compile_model(
         },
         "architecture": {key: model.metadata[key] for key in EXPECTED},
         "blocks_per_chunk": blocks_per_chunk,
-        "chunk_count": len(chunks),
-        "chunks": chunks,
+        "structure_count": structure_count + 4,
         "tensors": tensor_entries,
         "execution": _execution_plan(model),
     }
     manifest_path = paths.root / "lfm-model-manifest.json"
     manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
-    print(f"wrote {len(chunks)} chunks to {paths.root}", flush=True)
+    print(f"wrote {structure_count + 4} runtime structures to {paths.root}", flush=True)
     return manifest
+
+
+_LAYER_TENSOR = re.compile(r"^blk\.(\d+)\.(.+)$")
+
+
+def _runtime_tensor_path(name: str, type_name: str) -> str:
+    if name == "token_embd.weight":
+        return "lm_head"
+    if name == "token_embd_norm.weight":
+        return "final_norm"
+    match = _LAYER_TENSOR.fullmatch(name)
+    if match is None:
+        raise ValueError(f"unmapped model tensor: {name}")
+    layer = int(match.group(1))
+    suffix = match.group(2)
+    if type_name == "F32":
+        float_names = {
+            "attn_norm.weight": "attn_norm",
+            "ffn_norm.weight": "ffn_norm",
+            "shortconv.conv.weight": "shortconv_conv",
+            "attn_k_norm.weight": "attn_k_norm",
+            "attn_q_norm.weight": "attn_q_norm",
+        }
+        part = float_names.get(suffix)
+        if part is None:
+            raise ValueError(f"unmapped F32 tensor: {name}")
+        if layer == 0:
+            return {
+                "attn_norm": "rms0_weight",
+                "ffn_norm": "ffn_norm0_weight",
+                "shortconv_conv": "shortconv0_conv",
+            }[part]
+        return f"layers/{layer:03d}/{part}"
+    quant_names = {
+        "shortconv.in_proj.weight": "shortconv_in",
+        "shortconv.out_proj.weight": "shortconv_out",
+        "attn_k.weight": "attn_k",
+        "attn_v.weight": "attn_v",
+        "attn_q.weight": "attn_q",
+        "attn_output.weight": "attn_out",
+        "ffn_gate.weight": "ffn_gate",
+        "ffn_up.weight": "ffn_up",
+        "ffn_down.weight": "ffn_down",
+    }
+    part = quant_names.get(suffix)
+    if part is None:
+        raise ValueError(f"unmapped quant tensor: {name}")
+    if layer == 0:
+        return {
+            "shortconv_in": "shortconv0_in",
+            "shortconv_out": "shortconv0_out",
+            "ffn_gate": "ffn_gate0",
+            "ffn_up": "ffn_up0",
+            "ffn_down": "ffn_down0",
+        }[part]
+    return f"layers/{layer:03d}/{part}"
 
 
 def compile_bos_pack(

@@ -1,0 +1,98 @@
+# 26.3-pre-1 performance notes
+
+検証対象は Minecraft Java Edition `26.3-pre-1`、pack format `119.0`、
+`LFM2.5-1.2B-JP-202606-Q4_0.gguf` です。数値はこのリポジトリのローカル
+検証サーバーで 2026-09-04 に測定しました。
+
+## JAR解析から採用した経路
+
+`server-26.3-pre-1.jar` の `ComputeCommand`、`StorageValue`、`Sum`、
+`Product`、`Length`、`MacroFunction`、`CommandStorage` を bytecode まで確認しました。
+
+- `compute` は1回の `LootContext` を作り、provider tree をJava内で評価する。
+- `sum` / `product` / `length` はJavaループで処理される。256項の計算を
+  256本のmcfunctionコマンドへ展開するより、provider treeへ寄せる方がよい。
+- storage providerの各leafは毎回 `CommandStorage.get` とNBT path解決を行う。
+  同じscaleを32回参照しても共通部分式としては再利用されない。
+- `MacroFunction` は直近8展開のLRU cacheを持つ。数百～数千行同じphaseが続く
+  行列演算の直接dispatchには適している。
+
+この結果、Minecraftのコマンドを「計算機」として大量実行するのではなく、
+コマンドはJava provider評価を起動する境界に限定しています。
+
+## 採用した最適化
+
+### 量子化dotのscale共通化
+
+Q4_0は32要素ブロックのscaleを和の外へ、Q6_Kは全体scaleと16lane scaleを
+それぞれ内積部分の外へ出しました。同じstorage leafの再評価を減らします。
+
+256幅providerのstorage leaf数は次の通りです。
+
+| kernel | 変更前 | 変更後 | 削減 |
+| --- | ---: | ---: | ---: |
+| Q4_0 | 769 | 521 | 32.2% |
+| Q6_K | 1281 | 786 | 38.6% |
+
+### 中間scalar NBTの除去
+
+ベクトル出力は、`scalar set compute` と `append from scalar` の2コマンドを、
+26.3の `data modify ... append compute` 1コマンドへ置換しました。RMSNorm、
+ShortConv、residual、SwiGLU、RoPEで中間NBTの書き戻しと再読込を避けます。
+
+### phaseと重みchunkの直接dispatch
+
+行ごとに全phaseを順番に `execute if data storage` で探索していた処理を、
+`function .../$(phase)` のmacro dispatchへ変更しました。重みchunkも最大256分岐の
+線形探索を `function .../load/$(chunk)` へ変更しています。
+
+macro呼出しには必ず `with storage lfm:job` を渡します。これがないと追加の行バッチが
+実行されず、見かけ上だけtickが軽くなるため、テストで呼出し本数も検査しています。
+
+### 大規模lookup tableの遅延ロード
+
+65,536語彙のtokenizer、Minecraft入力用文字表、RoPE表を `/reload` のload tagから
+外しました。入力開始、最初のRoPE選択、最初のtoken復号時にだけmarker structureから
+storageへ読み、`loaded:1b` で再読込を防ぎます。通常のreloadではこの大量NBTコピーを
+行いません。
+
+初回利用時の一括コピー自体はまだ重いため、将来は表を小さなstructureへ分割して
+必要chunkだけ読む余地があります。
+
+### 生成器の一重化
+
+`compile-model` は全148 tensor、Layer 0～15、tied LM head、tokenizer、RoPEを
+ストリーム生成します。実行に使わない汎用 `weights/` 複製は作らず、実行用structure
+だけを保持します。生成物は2,295 structureで、固定function/structure参照切れは0です。
+
+## 実測
+
+同じサーバーでゲームをfreezeし、BOSから `/tick sprint` を実行しました。
+
+| 版 | 行/tick | 区間 | 平均ms/tick | 到達点 |
+| --- | ---: | ---: | ---: | --- |
+| 旧版 | 32 | 1,000 tick | 36.42 | Layer 1 ShortConv row 703 |
+| provider・dispatch最適化 | 32 | 1,000 tick | 23.72 | Layer 1 ShortConv row 735 |
+| scoreboard counter試作 | 32 | 1,000 tick | 25.57 | Layer 1 ShortConv row 735 |
+| 最終設定 | 42 | 3,000 tick | 27.77 | Layer 3 FFN |
+
+32行同士では、仕事量をほぼ維持しながらtick負荷を約35%削減しました。最終設定は
+長めの区間で30ms/tickを下回る42行/tickです。量子化kernel testはQ4_0、Q2_K、
+Q3_K、Q6_Kの全4種でMinecraft実値と生成時期待値が一致しました。
+
+## 棄却した案
+
+`row`、`chunk_row`、`chunk` をscoreboardだけで進め、tick末にNBTへ同期する試作は、
+同じ到達点で23.72から25.57ms/tickへ7.8%悪化しました。単純なstorage int providerは
+十分軽く、scoreboardコマンドと同期の追加コストが上回ったため採用していません。
+
+重みcarrierをmarkerからblock entityへ変える案も未採用です。現在のentity/NBT操作は
+1演算ごとではなく2,048 quant blockのchunk境界だけで発生します。block配置・更新・
+chunk dirty化が本当に軽いという実測がないため、置換はJFR比較後に判断します。
+
+## 次の候補
+
+- tokenizer、入力文字表、RoPEをchunk化し、初回の巨大NBTコピーもなくす。
+- marker structureとblock entity structureのロードを同じpayloadでJFR比較する。
+- Q2_K / Q3_Kでもscale参照をまとめられるprovider treeを作り、数値一致と深さを測る。
+- phaseごとのmsと処理行数を記録し、固定42ではなく安全な段階別batch幅にする。
