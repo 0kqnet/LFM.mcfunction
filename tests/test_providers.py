@@ -3,11 +3,13 @@ import tempfile
 from pathlib import Path
 
 from llmcf.generator import (
+    DEFAULT_FAST_Q4_STEPS_PER_TICK,
     DEFAULT_STEPS_PER_TICK,
     PackPaths,
     configure_bos_embedding_runtime,
     configure_rms0_runtime,
     configure_shortconv0_in_runtime,
+    configure_shortconv0_out_runtime,
     configure_shortconv0_mix_runtime,
     configure_ffn0_runtime,
     configure_quant_matvec_runtime,
@@ -72,12 +74,14 @@ class ProviderTests(unittest.TestCase):
             paths = generate_kernel_pack(directory, clean=True, kernel_widths=(256,))
             tick = (paths.functions / "tick.mcfunction").read_text().splitlines()
             fast = (paths.functions / "runtime" / "tick_fast.mcfunction").read_text()
+            run_batch = (paths.functions / "runtime" / "run_batch.mcfunction").read_text()
         self.assertEqual(tick.count('execute if data storage lfm:job {state:"running"} run function lfm:runtime/tick'), 1)
         self.assertEqual(
-            sum("runtime/tick_fast with storage lfm:job" in line for line in tick),
-            DEFAULT_STEPS_PER_TICK - 1,
+            sum("runtime/run_batch with storage lfm:job" in line for line in tick),
+            1,
         )
         self.assertEqual(fast, "$return run function lfm:runtime/dispatch_fast/$(phase)\n")
+        self.assertEqual(run_batch, "$return run function lfm:runtime/batch/$(batch_steps)\n")
 
     def test_only_matrix_rows_are_batched(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -90,16 +94,44 @@ class ProviderTests(unittest.TestCase):
             load = (paths.functions / "runtime" / "dispatch_fast" / "shortconv0_in_load.mcfunction").read_text()
             rms = (paths.functions / "runtime" / "dispatch_fast" / "rms0_apply.mcfunction").read_text()
             classifier = (paths.functions / "runtime" / "classify" / "shortconv0_in.mcfunction").read_text()
+            batch = (paths.functions / "runtime" / "batch" / f"{DEFAULT_STEPS_PER_TICK - 1}.mcfunction").read_text()
         self.assertIn("dispatch_fast/$(phase)", fast)
         self.assertIn("lfm:runtime/shortconv0_in/row", row)
         self.assertEqual(load, "return 0\n")
         self.assertEqual(rms, "return 0\n")
         self.assertIn("batchable set value 1b", classifier)
+        self.assertIn(f"batch_steps set value {DEFAULT_STEPS_PER_TICK - 1}", classifier)
+        self.assertEqual(batch.count("function lfm:runtime/tick_fast"), DEFAULT_STEPS_PER_TICK - 1)
+
+    def test_q4_2048_rows_use_fast_batch(self):
+        with tempfile.TemporaryDirectory() as directory:
+            paths = generate_kernel_pack(directory, clean=True, kernel_widths=(256,))
+            configure_shortconv0_in_runtime(paths, kind="Q4_0")
+            configure_shortconv0_out_runtime(paths, kind="Q4_0")
+            classifiers = [
+                (paths.functions / "runtime" / "classify" / f"{phase}.mcfunction").read_text()
+                for phase in ("shortconv0_in", "shortconv0_out")
+            ]
+            batch = (paths.functions / "runtime" / "batch" / f"{DEFAULT_FAST_Q4_STEPS_PER_TICK - 1}.mcfunction").read_text()
+        for classifier in classifiers:
+            self.assertIn(f"batch_steps set value {DEFAULT_FAST_Q4_STEPS_PER_TICK - 1}", classifier)
+        self.assertEqual(batch.count("function lfm:runtime/tick_fast"), DEFAULT_FAST_Q4_STEPS_PER_TICK - 1)
 
     def test_tick_batch_size_must_be_positive(self):
         with tempfile.TemporaryDirectory() as directory:
             with self.assertRaises(ValueError):
                 generate_kernel_pack(directory, steps_per_tick=0)
+            with self.assertRaises(ValueError):
+                generate_kernel_pack(directory, fast_q4_steps_per_tick=0)
+
+    def test_reset_clears_conversation_control_state(self):
+        with tempfile.TemporaryDirectory() as directory:
+            paths = generate_kernel_pack(directory, clean=True, kernel_widths=(256,))
+            reset = (paths.functions / "api" / "reset.mcfunction").read_text()
+        self.assertIn("data remove storage lfm:prefill active", reset)
+        self.assertIn("data remove storage lfm:prefill queue", reset)
+        self.assertIn("data remove storage lfm:generation active", reset)
+        self.assertIn("data remove storage lfm:generation token_ids", reset)
 
     def test_supported_widths(self):
         for width in (32, 64, 128, 256):
@@ -196,6 +228,8 @@ class ProviderTests(unittest.TestCase):
             loader_count = len(list((paths.functions / "runtime" / "shortconv0_in" / "load").glob("*.mcfunction")))
         self.assertEqual(row.count("row_acc set compute"), 1)
         self.assertIn("matrix.rows[-1]", row)
+        self.assertNotIn("increment_chunk_row", row)
+        self.assertIn("unless data storage lfm:scratch matrix.rows[-1]", row)
         self.assertIn("load_selected with storage lfm:job", loader)
         self.assertEqual(loader_count, 24)
         self.assertIn("shortconv0.in_proj set value []", loader)
@@ -247,7 +281,8 @@ class ProviderTests(unittest.TestCase):
         self.assertEqual(row.count("row_acc set compute"), 1)
         self.assertIn("load_selected with storage lfm:job", loader)
         self.assertEqual(loader_count, 32)
-        self.assertIn("chunk_row:64", row)
+        self.assertNotIn("increment_chunk_row", row)
+        self.assertIn("unless data storage lfm:scratch matrix.rows[-1]", row)
 
     def test_swiglu_provider_uses_pow_and_both_inputs(self):
         provider = repr(swiglu_provider(7))

@@ -33,6 +33,7 @@ from .structure import write_quant_chunk
 
 PACK_FORMAT = 119
 DEFAULT_STEPS_PER_TICK = 42
+DEFAULT_FAST_Q4_STEPS_PER_TICK = 73
 
 
 @dataclass(frozen=True)
@@ -65,9 +66,10 @@ def generate_kernel_pack(
     clean: bool = False,
     kernel_widths: tuple[int, ...] = (32, 64, 128, 256),
     steps_per_tick: int = DEFAULT_STEPS_PER_TICK,
+    fast_q4_steps_per_tick: int = DEFAULT_FAST_Q4_STEPS_PER_TICK,
 ) -> PackPaths:
-    if steps_per_tick < 1:
-        raise ValueError("steps_per_tick must be positive")
+    if steps_per_tick < 1 or fast_q4_steps_per_tick < 1:
+        raise ValueError("steps_per_tick values must be positive")
     paths = PackPaths(Path(destination))
     if clean and paths.root.exists():
         shutil.rmtree(paths.root)
@@ -119,17 +121,15 @@ def generate_kernel_pack(
             [
                 'execute if data storage lfm:job {state:"running"} run function lfm:runtime/tick',
                 'execute if data storage lfm:job {state:"running"} run function lfm:runtime/classify_batch with storage lfm:job',
+                'execute if data storage lfm:job {state:"running",batchable:1b} run function lfm:runtime/run_batch with storage lfm:job',
             ]
-            + [
-                'execute if data storage lfm:job {state:"running",batchable:1b} run function lfm:runtime/tick_fast with storage lfm:job'
-            ]
-            * (steps_per_tick - 1)
         ),
     )
     _text(
         paths.functions / "runtime" / "_routes.txt",
         "\n".join(
             [
+                f"# batch-config default={steps_per_tick} fast_q4={fast_q4_steps_per_tick}",
                 "data modify storage lfm:job elapsed_ticks set value 0L",
                 "execute store result storage lfm:job elapsed_ticks long 1 run time query gametime",
                 'execute if data storage lfm:job {phase:"kernel_test"} run function lfm:test/run_kernel',
@@ -572,7 +572,7 @@ def configure_shortconv0_in_runtime(
         paths.float_providers / "shortconv0_in" / "row.json",
         quant_row_dot_provider(kind, input_width, activation_path="normalized"),
     )
-    for provider_name, field in (("increment_row", "row"), ("increment_chunk_row", "chunk_row"), ("increment_chunk", "chunk")):
+    for provider_name, field in (("increment_row", "row"), ("increment_chunk", "chunk")):
         _json(
             paths.int_providers / "shortconv0_in" / f"{provider_name}.json",
             {
@@ -607,7 +607,6 @@ def configure_shortconv0_in_runtime(
                     f"execute in lfm:runtime positioned 0 0 0 run place template lfm:runtime/shortconv0_in/{chunk:03d}",
                     "execute in lfm:runtime positioned 0 0 0 run data modify storage lfm:scratch matrix set from entity @e[type=minecraft:marker,tag=lfm.weight_chunk,limit=1,sort=nearest] data",
                     "execute in lfm:runtime run kill @e[type=minecraft:marker,tag=lfm.weight_chunk]",
-                    "data modify storage lfm:job chunk_row set value 0",
                     'data modify storage lfm:job phase set value "shortconv0_in"',
                 ]
             ),
@@ -634,11 +633,10 @@ def configure_shortconv0_in_runtime(
         [
             "data modify storage lfm:scratch shortconv0.in_proj append from storage lfm:scratch row_acc",
             "data modify storage lfm:job row set compute default integer lfm:shortconv0_in/increment_row",
-            "data modify storage lfm:job chunk_row set compute default integer lfm:shortconv0_in/increment_chunk_row",
             "data modify storage lfm:job processed_weights set compute default integer lfm:shortconv0_in/processed",
             f"execute if data storage lfm:job {{row:{rows}}} run return run function lfm:runtime/shortconv0_in/done",
-            f"execute if data storage lfm:job {{chunk_row:{rows_per_chunk}}} run data modify storage lfm:job chunk set compute default integer lfm:shortconv0_in/increment_chunk",
-            f"execute if data storage lfm:job {{chunk_row:{rows_per_chunk}}} run data modify storage lfm:job phase set value \"shortconv0_in_load\"",
+            "execute unless data storage lfm:scratch matrix.rows[-1] run data modify storage lfm:job chunk set compute default integer lfm:shortconv0_in/increment_chunk",
+            'execute unless data storage lfm:scratch matrix.rows[-1] run data modify storage lfm:job phase set value "shortconv0_in_load"',
         ]
     )
     _text(paths.functions / "runtime" / "shortconv0_in" / "row.mcfunction", "\n".join(row_commands))
@@ -667,6 +665,7 @@ def configure_shortconv0_in_runtime(
     lines.extend(
         [
             'execute if data storage lfm:job {phase:"shortconv0_in_load"} run return run function lfm:runtime/shortconv0_in/load',
+            f'# batch-class shortconv0_in {"fast_q4" if kind == "Q4_0" and input_width == 2048 else "default"}',
             'execute if data storage lfm:job {phase:"shortconv0_in"} run return run function lfm:runtime/shortconv0_in/row',
         ]
     )
@@ -748,10 +747,10 @@ def configure_shortconv0_out_runtime(paths: PackPaths, work_offset: int = 4096 +
         paths.float_providers / "shortconv0_out" / "row.json",
         quant_row_dot_provider(kind, width, activation_path="shortconv0.mixed"),
     )
-    for provider_name, field in (("increment_row", "row"), ("increment_chunk_row", "chunk_row"), ("increment_chunk", "chunk")):
+    for provider_name, field in (("increment_row", "row"), ("increment_chunk", "chunk")):
         _json(paths.int_providers / "shortconv0_out" / f"{provider_name}.json", {"type": "minecraft:add", "inputs": [{"type": "minecraft:storage", "storage": "lfm:job", "path": field, "fallback": 0}, 1]})
     for chunk in range(8):
-        _text(paths.functions / "runtime" / "shortconv0_out" / "load" / f"{chunk}.mcfunction", "\n".join([f"execute in lfm:runtime positioned 0 0 0 run place template lfm:runtime/shortconv0_out/{chunk:03d}", "execute in lfm:runtime positioned 0 0 0 run data modify storage lfm:scratch matrix set from entity @e[type=minecraft:marker,tag=lfm.weight_chunk,limit=1,sort=nearest] data", "execute in lfm:runtime run kill @e[type=minecraft:marker,tag=lfm.weight_chunk]", "data modify storage lfm:job chunk_row set value 0", 'data modify storage lfm:job phase set value "shortconv0_out"']))
+        _text(paths.functions / "runtime" / "shortconv0_out" / "load" / f"{chunk}.mcfunction", "\n".join([f"execute in lfm:runtime positioned 0 0 0 run place template lfm:runtime/shortconv0_out/{chunk:03d}", "execute in lfm:runtime positioned 0 0 0 run data modify storage lfm:scratch matrix set from entity @e[type=minecraft:marker,tag=lfm.weight_chunk,limit=1,sort=nearest] data", "execute in lfm:runtime run kill @e[type=minecraft:marker,tag=lfm.weight_chunk]", 'data modify storage lfm:job phase set value "shortconv0_out"']))
     _text(paths.functions / "runtime" / "shortconv0_out" / "load.mcfunction", "\n".join(["execute if data storage lfm:job {chunk:0} run data modify storage lfm:scratch shortconv0.output set value []", "function lfm:runtime/shortconv0_out/load_selected with storage lfm:job"]))
     _text(paths.functions / "runtime" / "shortconv0_out" / "load_selected.mcfunction", "$return run function lfm:runtime/shortconv0_out/load/$(chunk)")
     commands = [
@@ -759,7 +758,7 @@ def configure_shortconv0_out_runtime(paths: PackPaths, work_offset: int = 4096 +
         "data remove storage lfm:scratch matrix.rows[-1]",
         "data modify storage lfm:scratch row_acc set compute default float lfm:shortconv0_out/row",
     ]
-    commands.extend(["data modify storage lfm:scratch shortconv0.output append from storage lfm:scratch row_acc", "data modify storage lfm:job row set compute default integer lfm:shortconv0_out/increment_row", "data modify storage lfm:job chunk_row set compute default integer lfm:shortconv0_out/increment_chunk_row", f"execute if data storage lfm:job {{row:{rows}}} run return run function lfm:runtime/shortconv0_out/done", f"execute if data storage lfm:job {{chunk_row:{rows_per_chunk}}} run data modify storage lfm:job chunk set compute default integer lfm:shortconv0_out/increment_chunk", f'execute if data storage lfm:job {{chunk_row:{rows_per_chunk}}} run data modify storage lfm:job phase set value "shortconv0_out_load"'])
+    commands.extend(["data modify storage lfm:scratch shortconv0.output append from storage lfm:scratch row_acc", "data modify storage lfm:job row set compute default integer lfm:shortconv0_out/increment_row", f"execute if data storage lfm:job {{row:{rows}}} run return run function lfm:runtime/shortconv0_out/done", "execute unless data storage lfm:scratch matrix.rows[-1] run data modify storage lfm:job chunk set compute default integer lfm:shortconv0_out/increment_chunk", 'execute unless data storage lfm:scratch matrix.rows[-1] run data modify storage lfm:job phase set value "shortconv0_out_load"'])
     _text(paths.functions / "runtime" / "shortconv0_out" / "row.mcfunction", "\n".join(commands))
     done = [f"data modify storage lfm:job processed_weights set value {total_work}"]
     if next_phase is None:
@@ -769,7 +768,7 @@ def configure_shortconv0_out_runtime(paths: PackPaths, work_offset: int = 4096 +
     _text(paths.functions / "runtime" / "shortconv0_out" / "done.mcfunction", "\n".join(done))
     tick = paths.functions / "runtime" / "_routes.txt"
     lines = tick.read_text(encoding="utf-8").rstrip().splitlines()
-    lines.extend(['execute if data storage lfm:job {phase:"shortconv0_out_load"} run return run function lfm:runtime/shortconv0_out/load', 'execute if data storage lfm:job {phase:"shortconv0_out"} run return run function lfm:runtime/shortconv0_out/row'])
+    lines.extend(['execute if data storage lfm:job {phase:"shortconv0_out_load"} run return run function lfm:runtime/shortconv0_out/load', f'# batch-class shortconv0_out {"fast_q4" if kind == "Q4_0" else "default"}', 'execute if data storage lfm:job {phase:"shortconv0_out"} run return run function lfm:runtime/shortconv0_out/row'])
     _text(tick, "\n".join(lines))
 
 
@@ -835,10 +834,10 @@ def configure_quant_matvec_runtime(
             paths.float_providers / provider_name / "row.json",
             quant_row_dot_provider(kind, input_width, activation_path=input_path),
         )
-    for counter_provider, field in (("increment_row", "row"), ("increment_chunk_row", "chunk_row"), ("increment_chunk", "chunk")):
+    for counter_provider, field in (("increment_row", "row"), ("increment_chunk", "chunk")):
         _json(paths.int_providers / name / f"{counter_provider}.json", {"type": "minecraft:add", "inputs": [{"type": "minecraft:storage", "storage": "lfm:job", "path": field, "fallback": 0}, 1]})
     for chunk in range(chunk_count):
-        _text(paths.functions / "runtime" / name / "load" / f"{chunk}.mcfunction", "\n".join([f"execute in lfm:runtime positioned 0 0 0 run place template lfm:runtime/{structure_name}/{chunk:03d}", "execute in lfm:runtime positioned 0 0 0 run data modify storage lfm:scratch matrix set from entity @e[type=minecraft:marker,tag=lfm.weight_chunk,limit=1,sort=nearest] data", "execute in lfm:runtime run kill @e[type=minecraft:marker,tag=lfm.weight_chunk]", "data modify storage lfm:job chunk_row set value 0", f'data modify storage lfm:job phase set value "{name}"']))
+        _text(paths.functions / "runtime" / name / "load" / f"{chunk}.mcfunction", "\n".join([f"execute in lfm:runtime positioned 0 0 0 run place template lfm:runtime/{structure_name}/{chunk:03d}", "execute in lfm:runtime positioned 0 0 0 run data modify storage lfm:scratch matrix set from entity @e[type=minecraft:marker,tag=lfm.weight_chunk,limit=1,sort=nearest] data", "execute in lfm:runtime run kill @e[type=minecraft:marker,tag=lfm.weight_chunk]", f'data modify storage lfm:job phase set value "{name}"']))
     load_commands: list[str] = []
     if write_output:
         load_commands.append(f"execute if data storage lfm:job {{chunk:0}} run data modify storage lfm:scratch {output_path} set value []")
@@ -870,12 +869,13 @@ def configure_quant_matvec_runtime(
                 "execute if score #current lfm.argmax > #best lfm.argmax run scoreboard players operation #best lfm.argmax = #current lfm.argmax",
             ]
         )
-    commands.extend([f"data modify storage lfm:job row set compute default integer lfm:{name}/increment_row", f"data modify storage lfm:job chunk_row set compute default integer lfm:{name}/increment_chunk_row", f"execute if data storage lfm:job {{row:{rows}}} run return run function lfm:runtime/{name}/done", f"execute if data storage lfm:job {{chunk_row:{rows_per_chunk}}} run data modify storage lfm:job chunk set compute default integer lfm:{name}/increment_chunk", f'execute if data storage lfm:job {{chunk_row:{rows_per_chunk}}} run data modify storage lfm:job phase set value "{name}_load"'])
+    commands.extend([f"data modify storage lfm:job row set compute default integer lfm:{name}/increment_row", f"execute if data storage lfm:job {{row:{rows}}} run return run function lfm:runtime/{name}/done", f"execute unless data storage lfm:scratch matrix.rows[-1] run data modify storage lfm:job chunk set compute default integer lfm:{name}/increment_chunk", f'execute unless data storage lfm:scratch matrix.rows[-1] run data modify storage lfm:job phase set value "{name}_load"'])
     _text(paths.functions / "runtime" / name / "row.mcfunction", "\n".join(commands))
     _text(paths.functions / "runtime" / name / "done.mcfunction", "\n".join([f'data modify storage lfm:job phase set value "{next_phase}"', "data modify storage lfm:job row set value 0", "data modify storage lfm:job chunk set value 0", "data modify storage lfm:job chunk_row set value 0", "data modify storage lfm:job block set value 0"]))
     tick = paths.functions / "runtime" / "_routes.txt"
     lines = tick.read_text(encoding="utf-8").rstrip().splitlines()
-    lines.extend([f'execute if data storage lfm:job {{phase:"{name}_load"}} run return run function lfm:runtime/{name}/load', f'execute if data storage lfm:job {{phase:"{name}"}} run return run function lfm:runtime/{name}/row'])
+    batch_class = "fast_q4" if kind == "Q4_0" and input_width == 2048 and not online_argmax else "default"
+    lines.extend([f'execute if data storage lfm:job {{phase:"{name}_load"}} run return run function lfm:runtime/{name}/load', f"# batch-class {name} {batch_class}", f'execute if data storage lfm:job {{phase:"{name}"}} run return run function lfm:runtime/{name}/row'])
     _text(tick, "\n".join(lines))
 
 
@@ -2017,6 +2017,12 @@ def _api_functions(paths: PackPaths) -> None:
             "data remove storage lfm:cache shortconv",
             "data remove storage lfm:cache attention",
             "data remove storage lfm:cache tokens",
+            "data remove storage lfm:prefill active",
+            "data remove storage lfm:prefill queue",
+            "data remove storage lfm:generation active",
+            "data remove storage lfm:generation remaining",
+            "data remove storage lfm:generation token_ids",
+            "data remove storage lfm:generation pieces",
             "data modify storage lfm:cache position set value 0",
         ]
     )
@@ -2158,13 +2164,25 @@ _PHASE_ROUTE = re.compile(
     r'^execute if data storage lfm:job \{phase:"([a-z0-9_]+)"\} '
     r'run return run function ([a-z0-9_:/.-]+)$'
 )
+_BATCH_CONFIG = re.compile(r"^# batch-config default=(\d+) fast_q4=(\d+)$")
+_BATCH_CLASS = re.compile(r"^# batch-class ([a-z0-9_]+) (default|fast_q4)$")
 
 
 def _sync_batched_runtime(routes_path: Path, value: str) -> None:
     lines = value.rstrip().splitlines()
     routes: dict[str, str] = {}
+    batch_classes: dict[str, str] = {}
+    batch_sizes = {"default": DEFAULT_STEPS_PER_TICK, "fast_q4": DEFAULT_FAST_Q4_STEPS_PER_TICK}
     prefix: list[str] = []
     for line in lines:
+        config_match = _BATCH_CONFIG.fullmatch(line)
+        if config_match is not None:
+            batch_sizes = {"default": int(config_match.group(1)), "fast_q4": int(config_match.group(2))}
+            continue
+        class_match = _BATCH_CLASS.fullmatch(line)
+        if class_match is not None:
+            batch_classes[class_match.group(1)] = class_match.group(2)
+            continue
         match = _PHASE_ROUTE.fullmatch(line)
         if match is None:
             prefix.append(line)
@@ -2188,7 +2206,13 @@ def _sync_batched_runtime(routes_path: Path, value: str) -> None:
             encoding="utf-8",
         )
         (classify_dir / f"{phase}.mcfunction").write_text(
-            f"data modify storage lfm:job batchable set value {1 if is_row else 0}b\n",
+            "\n".join(
+                [
+                    f"data modify storage lfm:job batchable set value {1 if is_row else 0}b",
+                    f"data modify storage lfm:job batch_steps set value {batch_sizes[batch_classes.get(phase, 'default')] - 1}",
+                ]
+            )
+            + "\n",
             encoding="utf-8",
         )
 
@@ -2200,6 +2224,16 @@ def _sync_batched_runtime(routes_path: Path, value: str) -> None:
     )
     (runtime / "classify_batch.mcfunction").write_text(
         "$return run function lfm:runtime/classify/$(phase)\n", encoding="utf-8"
+    )
+    batch_dir = runtime / "batch"
+    batch_dir.mkdir(parents=True, exist_ok=True)
+    for steps in sorted({size - 1 for size in batch_sizes.values()}):
+        (batch_dir / f"{steps}.mcfunction").write_text(
+            "function lfm:runtime/tick_fast with storage lfm:job\n" * steps,
+            encoding="utf-8",
+        )
+    (runtime / "run_batch.mcfunction").write_text(
+        "$return run function lfm:runtime/batch/$(batch_steps)\n", encoding="utf-8"
     )
     (runtime / "tick.mcfunction").write_text(
         "\n".join([*prefix, "function lfm:runtime/dispatch with storage lfm:job"]) + "\n",

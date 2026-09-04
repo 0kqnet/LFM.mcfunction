@@ -63,6 +63,31 @@ Q4_0のpacked nibbleは生成時に-8～7のsigned ByteArrayへ展開します�
 生成済みdatapack全体は902,482,497 bytesです。互換性のない重み表現なのでmanifest
 schemaを3とし、`runtime_q4_0_encoding: signed_byte_array`を記録します。
 
+### 重みリストによるchunk境界判定
+
+各行の処理後に重みを`matrix.rows[-1]`からpopしているため、別の`chunk_row`を毎行
+incrementする必要はありません。リスト末尾が存在しなくなった時点をchunk境界として
+次のstructureへ移るようにし、1トークン473,088行ぶんのinteger provider評価とNBT更新を
+削除しました。42行/tickのまま、3000 tickの同じLayer 3 FFN up row 6269到達で
+35.45から29.41ms/tickへ短縮しました。続く7000 tickは30.13ms/tick、3000 tickは
+31.80ms/tickで、全16層とLM headを通過して次トークン開始まで確認しています。
+
+### phase別の行batch
+
+入力幅2048のQ4_0行は73行/tick、入力幅8192のFFN downとonline argmax付きLM headは
+42行/tickに分けました。phase classifierが`batch_steps`を選び、macroから対応する
+batch functionを呼ぶため、tick functionへ同じコマンドを数十本直書きせずに済みます。
+
+完全リセットしたBOS推論を73/42設定で最後まで通した10,200 tickの4区間は、45.23、
+49.09、50.24、57.77ms/tickでした。実時間を合算した全体平均は49.31ms/tickです。
+最後の区間はLM head単体の負荷が高い一方、全体では目標の平均50ms/tick未満です。
+出力は固定42行版と同じtoken 3400「え」、logit 7.521915fに一致しました。
+
+固定42行版は完全リセットから13,000 tickでLM head row 9723、さらに3,000 tickで完了し、
+各区間32.07、30.35ms/tickでした。通常20 TPSで比較すると、最初の1 tokenに必要な
+tick数は約16,000から10,200へ36%減ります。`tick sprint`中はCPU計算律速なので、
+実時間そのものはほぼ同じです。
+
 ### phaseと重みchunkの直接dispatch
 
 行ごとに全phaseを順番に `execute if data storage` で探索していた処理を、
@@ -111,21 +136,23 @@ bossbarコマンドを毎推論tickから除外しました。行列providerが�
 | 行単位provider | 42 | 5,000 tick | 30.90 | 1トークン完走、次トークンLayer 0 |
 | Q4事前展開 | 42 | 3,000 tick | 18.20 | Layer 3 FFN up row 6269 |
 | Q4事前展開 | 42 | 10,000 tick | 19.41 | 1トークン完走、次トークンLayer 0 |
+| chunk境界最適化 | 42 | 13,000 tick | 32.07 | LM head row 9723 |
+| phase別batch | 73/42 | 10,200 tick | 49.31 | 1トークン完走、token 3400「え」 |
 
-32行同士では、仕事量をほぼ維持しながらtick負荷を約35%削減しました。最終設定は
-長めの区間で30ms/tickを下回る42行/tickです。量子化kernel testはQ4_0、Q2_K、
-Q3_K、Q6_Kの全4種でMinecraft実値と生成時期待値が一致しました。
+32行同士では、仕事量をほぼ維持しながらtick負荷を約35%削減しました。この時点では
+長めの区間で30ms/tickを下回る42行/tickを使っていました。量子化kernel testは
+Q4_0、Q2_K、Q3_K、Q6_Kの全4種でMinecraft実値と生成時期待値が一致しました。
 
 行単位provider版は1行の仕事量が大幅に増えたため、ms/tickだけでは旧版との速度を
 比較できません。42行/tickのままBOSから13,000 tick以内で1トークンを完走し、
-キャッシュへの出力token追加と次token開始まで確認しました。負荷は目標の平均
-30ms/tick付近なので、batch幅は42を維持しています。
+キャッシュへの出力token追加と次token開始まで確認しました。その後、目標を平均
+50ms/tickへ変更したため、軽量Q4_0 phaseだけ73へ引き上げています。
 
 Q4事前展開版は同じ42行/tick・同じLayer 3区間で31.12から18.20ms/tickへ41.5%短縮
-しました。Q4_0単体kernelは事前展開前と同じ30.796875fに一致します。一方、BOSから
-16層を通した最終argmaxは行単位provider版の708から1955へ変化しました。整数quantは
-一致しているため、演算木短縮による浮動小数点丸め差が深い層で増幅された結果として
-扱い、生成品質の比較対象に残します。
+しました。Q4_0単体kernelは事前展開前と同じ30.796875fに一致します。途中の試験で
+最終argmaxが複数値になった原因は、`api/reset`がgeneration/prefill制御状態を消して
+いなかったことでした。これらもreset対象へ追加した完全リセット後は、固定42版と
+73/42版の両方がtoken 3400、logit 7.521915fで一致しています。
 
 ## 棄却した案
 
@@ -141,6 +168,16 @@ softmaxのexpを最初の和計算時にNBTリストへ保存し、weighted sum�
 powの再計算削減よりリストへのappendとindexed readが重く、改善がないため棄却しました。
 このA/B時は外部CPU負荷により過去の絶対値より遅かったため、絶対値ではなく同じ到達点の
 隣接比較だけを採否に使っています。
+
+入力幅2048のQ4_0行を86行/tickまで増やす案は、3000 tickでLayer 7まで進む一方、
+72.46ms/tickとなったため棄却しました。65行版の純粋なShortConv区間も48.24ms/tickで、
+phaseや同時CPU負荷による揺れが大きいことが分かりました。最終的にはBOSから出力までの
+全区間平均で選び、73/42の段階別batchを採用しています。
+
+structure内markerのUUIDを固定し、selectorの代わりにUUIDで直接参照する案も確認しました。
+コマンドからUUID指定したmarkerは直接`data get`と`kill`ができますが、`place template`は
+structure NBTに保存したUUIDを新しいランダムUUIDへ置換します。実際の重みstructureを
+配置して固定UUIDでは見つからないことを確認したため、この経路は利用できません。
 
 gate行とup行を同じtickで交互に評価し、その場でSwiGLUへ流すFFN融合も試作しました。
 中間の8192要素配列2本と別SwiGLU走査は消えますが、42融合行/tickでは3000 tickが
@@ -162,4 +199,4 @@ chunk dirty化が本当に軽いという実測がないため、置換はJFR比
 - tokenizer、入力文字表、RoPEをchunk化し、初回の巨大NBTコピーもなくす。
 - marker structureとblock entity structureのロードを同じpayloadでJFR比較する。
 - Q2_K / Q3_Kでもscale参照をまとめられるprovider treeを作り、数値一致と深さを測る。
-- phaseごとのmsと処理行数を記録し、固定42ではなく安全な段階別batch幅にする。
+- LM headとFFN downをさらに分け、全体平均を維持したまま重いphaseの瞬間負荷を均す。
