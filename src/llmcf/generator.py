@@ -956,6 +956,55 @@ def configure_minecraft_input_runtime(
             ]
         ),
     )
+    _json(
+        paths.namespace / "dialog" / "chat.json",
+        {
+            "type": "minecraft:multi_action",
+            "title": {"text": "LFM 推論", "color": "light_purple"},
+            "external_title": {"text": "LFM 推論"},
+            "pause": False,
+            "body": [
+                {
+                    "type": "minecraft:plain_message",
+                    "contents": {
+                        "text": "Minecraft内だけで入力をトークン化し、8トークン生成します。引用符とバックスラッシュは使用できません。",
+                        "color": "gray",
+                    },
+                    "width": 310,
+                }
+            ],
+            "inputs": [
+                {
+                    "type": "minecraft:text",
+                    "key": "message",
+                    "width": 310,
+                    "label": {"text": "メッセージ"},
+                    "initial": "こんにちは",
+                    "max_length": 64,
+                }
+            ],
+            "columns": 1,
+            "actions": [
+                {
+                    "label": {"text": "推論開始", "color": "green"},
+                    "tooltip": {"text": "入力を送信して推論を開始します"},
+                    "width": 310,
+                    "action": {
+                        "type": "minecraft:dynamic/run_command",
+                        "template": 'function lfm:api/chat {message:"$(message)",max_tokens:8}',
+                    },
+                }
+            ],
+            "exit_action": {
+                "label": {"text": "閉じる"},
+                "width": 310,
+            },
+        },
+    )
+    _text(
+        paths.functions / "api" / "open_chat.mcfunction",
+        "\n".join(["tag @s add lfm.operator", "dialog show @s lfm:chat"]),
+    )
     _text(paths.functions / "api" / "input_status.mcfunction", "data get storage lfm:input")
     _text(
         paths.functions / "runtime" / "input" / "start.mcfunction",

@@ -1,4 +1,5 @@
 import unittest
+import json
 from pathlib import Path
 import tempfile
 
@@ -49,6 +50,28 @@ class TokenizerTests(unittest.TestCase):
         self.assertIn('chars."$(char)"', lookup)
         self.assertIn("runtime/input/load", api)
         self.assertNotIn("runtime/input/load", load)
+
+    def test_generates_chat_dialog(self):
+        with tempfile.TemporaryDirectory() as directory:
+            paths = generate_kernel_pack(Path(directory) / "pack")
+            configure_minecraft_input_runtime(paths, [6, 100], [7, 101])
+            dialog = json.loads(
+                (paths.namespace / "dialog" / "chat.json").read_text(encoding="utf-8")
+            )
+            opener = (paths.functions / "api" / "open_chat.mcfunction").read_text(
+                encoding="utf-8"
+            )
+        self.assertEqual(dialog["type"], "minecraft:multi_action")
+        self.assertEqual(dialog["inputs"][0]["key"], "message")
+        self.assertEqual(dialog["inputs"][0]["max_length"], 64)
+        self.assertEqual(
+            dialog["actions"][0]["action"],
+            {
+                "type": "minecraft:dynamic/run_command",
+                "template": 'function lfm:api/chat {message:"$(message)",max_tokens:8}',
+            },
+        )
+        self.assertEqual(opener, "tag @s add lfm.operator\ndialog show @s lfm:chat\n")
 
 
 if __name__ == "__main__":

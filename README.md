@@ -45,8 +45,15 @@ python -m llmcf.cli compile-model `
 
 ## Minecraft 内だけで文字列を渡す
 
-OP のプレイヤーがチャット欄から次を実行します。入力のトークン化、推論、復号、
-応答表示までサーバーのデータパック内で進み、外部の tokenizer は不要です。
+OP のプレイヤーが次を実行すると入力画面が開きます。「推論開始」を押すと、
+入力のトークン化、推論、復号、応答表示までサーバーのデータパック内で進み、
+外部の tokenizer は不要です。現在の画面では8トークンを生成します。
+
+```text
+/function lfm:api/open_chat
+```
+
+コマンドから直接開始する場合は次を実行します。
 
 ```text
 /function lfm:api/chat {message:"こんにちは",max_tokens:8}
