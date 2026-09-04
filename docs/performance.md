@@ -82,6 +82,13 @@ storageへ読み、`loaded:1b` で再読込を防ぎます。通常のreloadで�
 初回利用時の一括コピー自体はまだ重いため、将来は表を小さなstructureへ分割して
 必要chunkだけ読む余地があります。
 
+### ボスバー更新の分離
+
+進捗ボスバーは推論のtick functionから外し、scheduled functionで10tickごとに更新
+します。通常速度では0.5秒間隔の表示を保ちつつ、約30本のscoreboard、storage、
+bossbarコマンドを毎推論tickから除外しました。行列providerが支配的な3000 tick計測
+では差は測定ノイズ内でしたが、表示内容と推論の到達点が変わらないことを確認しています。
+
 ### 生成器の一重化
 
 `compile-model` は全148 tensor、Layer 0～15、tied LM head、tokenizer、RoPEを
@@ -121,6 +128,19 @@ Q4事前展開版は同じ42行/tick・同じLayer 3区間で31.12から18.20ms/
 扱い、生成品質の比較対象に残します。
 
 ## 棄却した案
+
+Attentionの64要素headを要素ごとにコピーせず、head単位のNBTリストとして
+HeadNorm、RoPE、KV cache間を渡す方式を試しました。しかし42行/tickの3000 tickが
+30.71ms/tick、続く3000 tickが37.75ms/tickとなり、後者はLayer 7 FFN up row 1959
+までしか進みませんでした。大きなリストcompoundのコピーが64個のscalarコピーより
+重いため棄却しました。
+
+softmaxのexpを最初の和計算時にNBTリストへ保存し、weighted sumで再利用する方式も
+試しました。同じPC負荷中の隣接A/Bでは、再利用ありが36.61ms/tick、再計算する基準版が
+35.45ms/tickで、どちらも3000 tick後にLayer 3 FFN up row 6269へ到達しました。
+powの再計算削減よりリストへのappendとindexed readが重く、改善がないため棄却しました。
+このA/B時は外部CPU負荷により過去の絶対値より遅かったため、絶対値ではなく同じ到達点の
+隣接比較だけを採否に使っています。
 
 gate行とup行を同じtickで交互に評価し、その場でSwiGLUへ流すFFN融合も試作しました。
 中間の8192要素配列2本と別SwiGLU走査は消えますが、42融合行/tickでは3000 tickが

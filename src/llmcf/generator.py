@@ -104,6 +104,7 @@ def generate_kernel_pack(
             [
                 "scoreboard objectives add lfm.ui dummy",
                 'execute unless data storage lfm:ui {initialized:1b} run function lfm:ui/setup',
+                "schedule function lfm:ui/tick 1t replace",
                 "execute in lfm:runtime run forceload add 0 0",
                 "execute in lfm:runtime run kill @e[type=minecraft:marker,tag=lfm.weight_chunk]",
                 'execute unless data storage lfm:job state run data merge storage lfm:job {model_sha:"",state:"idle",phase:"",layer:0,tensor:"",row:0,block:0,lane:0,processed_weights:0L,total_weights:0L,progress_ppm:0,elapsed_ticks:0L,input_token:1,result:{token_id:0,piece:"",logit:0.0f,verified:0b}}',
@@ -116,7 +117,6 @@ def generate_kernel_pack(
         paths.functions / "tick.mcfunction",
         "\n".join(
             [
-                "function lfm:ui/tick",
                 'execute if data storage lfm:job {state:"running"} run function lfm:runtime/tick',
                 'execute if data storage lfm:job {state:"running"} run function lfm:runtime/classify_batch with storage lfm:job',
             ]
@@ -161,6 +161,7 @@ def _progress_ui(paths: PackPaths) -> None:
         paths.functions / "ui" / "tick.mcfunction",
         "\n".join(
             [
+                "schedule function lfm:ui/tick 10t replace",
                 "bossbar set lfm:inference players",
                 'execute if data storage lfm:job {state:"running"} run bossbar set lfm:inference players @a[tag=lfm.operator]',
                 'execute if data storage lfm:job {state:"paused"} run bossbar set lfm:inference players @a[tag=lfm.operator]',
