@@ -322,6 +322,31 @@ def quant_row_dot_provider(
     return blocks[0] if len(blocks) == 1 else add(*blocks)
 
 
+def matrix_row_provider(kind: str, width: int, activation_path: str) -> dict[str, Any]:
+    """Read unfolded rows directly, retaining the original float reduction order."""
+    if kind not in ("Q4_0", "Q6_K"):
+        return quant_row_dot_provider(kind, width, activation_path)
+    if width < 256 or width % 256:
+        raise ValueError("row width must be a positive multiple of 256")
+    group_size = 16 if kind == "Q6_K" else 32
+    scale_path = "s" if kind == "Q6_K" else "d"
+    blocks = []
+    for block in range(0, width, 256):
+        groups = []
+        for start in range(block, block + 256, group_size):
+            terms = [
+                mul(float_storage(f"{activation_path}[{i}]"), float_storage(f"q[{i}]"))
+                for i in range(start, start + group_size)
+            ]
+            scale = float_storage(f"{scale_path}[{start // group_size}]")
+            groups.append(mul(scale, add(*terms)))
+        total = add(*groups)
+        if kind == "Q6_K":
+            total = mul(float_storage(f"d[{block // 256}]"), total)
+        blocks.append(total)
+    return blocks[0] if len(blocks) == 1 else add(*blocks)
+
+
 def rms_l2_provider(width: int = 2048, input_path: str = "activation") -> dict[str, Any]:
     if width <= 0:
         raise ValueError("RMS width must be positive")

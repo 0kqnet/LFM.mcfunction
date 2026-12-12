@@ -190,15 +190,14 @@ class Q6KBlock:
             float(struct.unpack_from("<e", raw, 208)[0]),
         )
 
-    def dequantize(self) -> list[float]:
-        result = [0.0] * 256
+    def unpacked_quants(self) -> bytes:
+        """Signed six-bit values in the same lane order as the activation."""
+        result = bytearray(256)
         for half in range(2):
             ql_base = half * 64
             qh_base = half * 32
-            scale_base = half * 8
             out_base = half * 128
             for lane in range(32):
-                scale_lane = lane // 16
                 low_a = self.ql[ql_base + lane]
                 low_b = self.ql[ql_base + lane + 32]
                 high = self.qh[qh_base + lane]
@@ -209,9 +208,12 @@ class Q6KBlock:
                     (low_b >> 4) | (((high >> 6) & 3) << 4),
                 )
                 for segment, quant in enumerate(quants):
-                    scale = self.scales[scale_base + scale_lane + segment * 2]
-                    result[out_base + lane + segment * 32] = self.d * scale * (quant - 32)
-        return result
+                    result[out_base + lane + segment * 32] = (quant - 32) & 0xFF
+        return bytes(result)
+
+    def dequantize(self) -> list[float]:
+        quants = struct.unpack("256b", self.unpacked_quants())
+        return [self.d * self.scales[i // 16] * q for i, q in enumerate(quants)]
 
     def dot(self, activations: Sequence[float]) -> float:
         if len(activations) != QK_K:

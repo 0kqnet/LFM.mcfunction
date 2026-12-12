@@ -139,6 +139,7 @@ def compile_model(
     model = parse_gguf(source)
     _validate_model(model)
     paths = generate_kernel_pack(destination, clean=True, kernel_widths=(256,))
+    paths = PackPaths(paths.root, lock["sha256"])
 
     tensor_types = {tensor.name: tensor.type_name for tensor in model.tensors}
     tensor_entries: list[dict] = []
@@ -202,6 +203,7 @@ def compile_model(
                         first_block,
                         blocks,
                         blocks_per_row,
+                        cache_key=f"{paths.model_sha}/{runtime_path}/{chunk_index:03d}",
                     )
                 entry["structure_count"] = chunk_count
                 structure_count += chunk_count
@@ -293,7 +295,7 @@ def compile_model(
     configure_lm_head_runtime(paths, rows=len(vocabulary))
     configure_token_embedding_runtime(paths, vocab_size=len(vocabulary), next_phase="rms0_load")
     configure_generation_runtime(paths)
-    configure_prefill_runtime(paths)
+    configure_prefill_runtime(paths, [index for index, heads in enumerate(kv_heads) if heads])
 
     tokenizer_manifest = {
         "model_sha256": lock["sha256"],
@@ -308,7 +310,7 @@ def compile_model(
     )
 
     manifest = {
-        "schema": 3,
+        "schema": 4,
         "model": {
             "repository": lock["repository"],
             "revision": lock["revision"],
@@ -319,8 +321,9 @@ def compile_model(
         },
         "architecture": {key: model.metadata[key] for key in EXPECTED},
         "blocks_per_chunk": blocks_per_chunk,
-        "runtime_weight_layout": "row_grouped_quant_blocks",
+        "runtime_weight_layout": "flat_q4_0_q6_k_rows",
         "runtime_q4_0_encoding": "signed_byte_array",
+        "runtime_q6_k_encoding": "signed_byte_array",
         "structure_count": structure_count + 4,
         "tensors": tensor_entries,
         "execution": _execution_plan(model),
@@ -453,6 +456,7 @@ def compile_bos_pack(
     ffn_norm_weights = struct.unpack(f"<{ffn_norm_tensor.elements}f", ffn_norm_raw)
 
     paths = generate_kernel_pack(destination, clean=True, kernel_widths=(256,))
+    paths = PackPaths(paths.root, lock["sha256"])
 
     def compile_quant_matrix(matrix_tensor, structure_path: str, activation: list[float]) -> list[float]:
         try:
@@ -483,6 +487,7 @@ def compile_bos_pack(
                     chunk * 2048,
                     matrix_blocks,
                     blocks_per_row,
+                    cache_key=f"{paths.model_sha}/{structure_path}/{chunk:03d}",
                 )
                 for row_offset in range(0, len(matrix_blocks), blocks_per_row):
                     outputs.append(
@@ -816,7 +821,7 @@ def compile_bos_pack(
     configure_lm_head_runtime(paths, rows=len(logits))
     configure_token_embedding_runtime(paths, vocab_size=len(logits), next_phase="rms0_load")
     configure_generation_runtime(paths)
-    configure_prefill_runtime(paths)
+    configure_prefill_runtime(paths, [index for index, heads in enumerate(kv_heads) if heads])
     proof = {
         "model_sha256": lock["sha256"],
         "tensor": tensor.name,

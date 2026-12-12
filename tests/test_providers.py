@@ -1,3 +1,4 @@
+import json
 import unittest
 import tempfile
 from pathlib import Path
@@ -25,6 +26,7 @@ from llmcf.generator import (
     generate_kernel_pack,
 )
 from llmcf.providers import (
+    matrix_row_provider,
     q4_0_term,
     q2k_dot_provider,
     q2k_quant,
@@ -51,6 +53,13 @@ def count_storage_providers(value):
 
 
 class ProviderTests(unittest.TestCase):
+    def test_pack_targets_java_26_3_release(self):
+        with tempfile.TemporaryDirectory() as directory:
+            paths = generate_kernel_pack(directory, kernel_widths=(256,))
+            pack = json.loads((paths.root / "pack.mcmeta").read_bytes())["pack"]
+        self.assertEqual(pack["min_format"], [121, 0])
+        self.assertEqual(pack["max_format"], [121, 0])
+
     def test_progress_bossbar_tracks_token_and_layer(self):
         with tempfile.TemporaryDirectory() as directory:
             paths = generate_kernel_pack(directory, clean=True, kernel_widths=(256,))
@@ -83,7 +92,7 @@ class ProviderTests(unittest.TestCase):
         self.assertEqual(fast, "$return run function lfm:runtime/dispatch_fast/$(phase)\n")
         self.assertEqual(run_batch, "$return run function lfm:runtime/batch/$(batch_steps)\n")
 
-    def test_only_matrix_rows_are_batched(self):
+    def test_matrix_batch_excludes_loads_and_vectors(self):
         with tempfile.TemporaryDirectory() as directory:
             paths = generate_kernel_pack(directory, clean=True, kernel_widths=(256,))
             configure_bos_embedding_runtime(paths, total_work=4096, next_phase="rms0_load")
@@ -116,6 +125,23 @@ class ProviderTests(unittest.TestCase):
         for classifier in classifiers:
             self.assertIn(f"batch_steps set value {DEFAULT_FAST_Q4_STEPS_PER_TICK - 1}", classifier)
         self.assertEqual(batch.count("function lfm:runtime/tick_fast"), DEFAULT_FAST_Q4_STEPS_PER_TICK - 1)
+
+    def test_weight_budget_limits_writes_after_loading_the_current_matrix(self):
+        with tempfile.TemporaryDirectory() as directory:
+            paths = generate_kernel_pack(directory, kernel_widths=(256,))
+            configure_bos_embedding_runtime(paths)
+            configure_shortconv0_in_runtime(paths, kind="Q4_0")
+            runtime = paths.functions / "runtime"
+            fill = (runtime / "weights/fill.mcfunction").read_text()
+            tick = (runtime / "tick.mcfunction").read_text()
+            loader = (runtime / "shortconv0_in/load/16.mcfunction").read_text()
+            reset = (paths.functions / "api/reset.mcfunction").read_text()
+        self.assertLess(fill.index("set from entity"), fill.index("matches 128.."))
+        self.assertLess(fill.index("matches 128.."), fill.index("$(id) page set"))
+        self.assertIn("matches 6000.. run scoreboard players reset #weight_pages", tick)
+        self.assertNotIn("#weight_pages", reset)
+        self.assertIn("lfm_w_shortconv0_in_1:p16", loader)
+        self.assertLess(loader.index("weights/error"), loader.index("phase set"))
 
     def test_tick_batch_size_must_be_positive(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -178,6 +204,19 @@ class ProviderTests(unittest.TestCase):
         self.assertIn("weight_row.blocks[3].q", provider)
         self.assertIn("normalized[1023]", provider)
         self.assertNotIn("row_acc", provider)
+
+    def test_flat_rows_keep_reduction_groups_and_signed_values(self):
+        for kind, groups in (("Q4_0", 8), ("Q6_K", 16)):
+            provider = matrix_row_provider(kind, 512, "x")
+            self.assertEqual(len(provider["inputs"]), 2)
+            last = provider["inputs"][1]
+            if kind == "Q6_K":
+                self.assertEqual(last["inputs"][0]["path"], "d[1]")
+                last = last["inputs"][1]
+            self.assertEqual(len(last["inputs"]), groups)
+            term = last["inputs"][-1]["inputs"][1]["inputs"][-1]
+            self.assertEqual([item["path"] for item in term["inputs"]], ["x[511]", "q[511]"])
+            self.assertNotIn("floor_div", repr(provider))
 
     def test_q6_value_has_no_activation_dependency(self):
         provider = repr(q6k_value(255))
@@ -303,7 +342,8 @@ class ProviderTests(unittest.TestCase):
             mix_final = (paths.functions / "runtime" / "layer1_shortconv_mix" / "block_7.mcfunction").read_text()
         self.assertEqual(float_before, float_after)
         self.assertIn("lfm:shortconv0_in/row", row)
-        self.assertIn("lfm:runtime/layers/001/shortconv_in/000", loader)
+        self.assertIn('source:"layers/001/shortconv_in/000"', loader)
+        self.assertIn("lfm_w_layers_001_shortconv_in_0:p0", loader)
         self.assertIn('phase set value "layer1_done"', final)
         self.assertIn("lfm:cache shortconv.layer1.prev1", mix_load)
         self.assertIn("lfm:cache shortconv.layer1.prev2", mix_final)
@@ -323,6 +363,11 @@ class ProviderTests(unittest.TestCase):
             score_done = (paths.functions / "runtime" / "layer2_attn_context" / "score_done_check.mcfunction").read_text()
             head0 = (paths.functions / "runtime" / "layer2_attn_k_norm" / "head_00.mcfunction").read_text()
             q_rope = (paths.functions / "runtime" / "layer2_attn_q_rope" / "head_31.mcfunction").read_text()
+            for phase in ("prepare_head", "score", "exp", "weighted"):
+                classifier = (paths.functions / "runtime/classify" / f"layer2_attn_context_{phase}.mcfunction").read_text()
+                self.assertIn("batchable set value 1b", classifier)
+                self.assertIn("batch_steps set value 31", classifier)
+            self.assertEqual((paths.functions / "runtime/dispatch_fast/layer2_attn_out_load.mcfunction").read_text(), "return 0\n")
         self.assertEqual(float_after - float_before, 201)
         self.assertIn("lfm:attention_v/row", v_row)
         self.assertIn("lfm:attention_k/row", k_row)
@@ -389,6 +434,29 @@ class ProviderTests(unittest.TestCase):
         self.assertIn("function lfm:api/continue", append_api)
         self.assertIn("lfm:runtime/prefill/token_complete", dispatch)
 
+    def test_prefix_cache_keys_include_history_and_save_only_one_kv_row(self):
+        with tempfile.TemporaryDirectory() as directory:
+            paths = generate_kernel_pack(directory, kernel_widths=(256,))
+            paths = PackPaths(paths.root, "model_a")
+            configure_bos_embedding_runtime(paths, model_sha=paths.model_sha)
+            configure_prefill_runtime(paths, [2, 5])
+            runtime = paths.functions / "runtime"
+            start = (paths.functions / "api/start_bos.mcfunction").read_text()
+            lookup = (runtime / "prefix/lookup.mcfunction").read_text()
+            save = (runtime / "prefix/save.mcfunction").read_text()
+            restore = (runtime / "prefix/restore.mcfunction").read_text()
+            complete = (runtime / "prefill/token_complete.mcfunction").read_text()
+        self.assertIn("v1_model_a", start)
+        self.assertIn('key:"$(prefix)_$(input_token)"', lookup)
+        self.assertIn("entries[4]", save)
+        self.assertIn("lfm:cache shortconv set from storage lfm:prefix entry.shortconv", restore)
+        for layer in (2, 5):
+            for field in ("keys", "values"):
+                path = f"attention.layer{layer}.{field}"
+                self.assertIn(f"{path}[-1]", save)
+                self.assertIn(f"{path} append", restore)
+        self.assertLess(complete.index("prefill/next"), complete.index("prefix/complete"))
+
     def test_tokenizer_lookup_uses_dynamic_macro_index(self):
         with tempfile.TemporaryDirectory() as directory:
             paths = generate_kernel_pack(directory, clean=True, kernel_widths=(256,))
@@ -422,7 +490,7 @@ class ProviderTests(unittest.TestCase):
             configure_token_embedding_runtime(paths)
             prepare = (paths.functions / "runtime" / "token_embedding" / "prepare.mcfunction").read_text()
             loader = (paths.functions / "runtime" / "token_embedding" / "load.mcfunction").read_text()
-            selected = (paths.functions / "runtime" / "token_embedding" / "append_selected.mcfunction").read_text()
+            selected = (paths.float_providers / "token_embedding/2047.json").read_text()
             step = (paths.functions / "runtime" / "token_embedding" / "step.mcfunction").read_text()
             api = (paths.functions / "api" / "start_token.mcfunction").read_text()
             continuation = (paths.functions / "api" / "continue.mcfunction").read_text()
@@ -433,8 +501,11 @@ class ProviderTests(unittest.TestCase):
         self.assertIn("load_selected with storage lfm:job", loader)
         self.assertIn("load/$(chunk)", load_selected)
         self.assertIn("lm_head/255", load255)
-        self.assertIn("embedding_row.blocks[$(index)]", selected)
-        self.assertIn("job block", step)
+        self.assertIn("lfm_w_lm_head_15:p255", load255)
+        self.assertIn("embedding_row.q[2047]", selected)
+        self.assertIn("embedding_row.s[127]", selected)
+        self.assertIn("embedding_row.d[7]", selected)
+        self.assertEqual(step.count("activation append compute"), 2048)
         self.assertIn("255", row_index)
         self.assertIn("$(token)", api)
         self.assertIn("result.token_id", continuation)

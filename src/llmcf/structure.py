@@ -21,7 +21,7 @@ from .nbt import (
 from .q2k import Q2KBlock, Q3KBlock, Q6KBlock, Q40BlockGroup
 
 
-DEFAULT_DATA_VERSION = 4440
+DEFAULT_DATA_VERSION = 5023  # Minecraft Java Edition 26.3 world_version
 
 
 def quant_chunk_structure(
@@ -41,27 +41,40 @@ def quant_chunk_structure(
     return marker_structure(marker_data, first_block, data_version)
 
 
+def _quant_row(blocks: Sequence[Q2KBlock | Q3KBlock | Q6KBlock | Q40BlockGroup]) -> dict:
+    if isinstance(blocks[0], Q40BlockGroup):
+        return {
+            "q": ByteArray(b"".join(block.unpacked_quants() for block in blocks)),
+            "d": ListTag(TAG_FLOAT, [Float(d) for block in blocks for d in block.d]),
+        }
+    if isinstance(blocks[0], Q6KBlock):
+        return {
+            "q": ByteArray(b"".join(block.unpacked_quants() for block in blocks)),
+            "s": ByteArray(bytes(s & 0xFF for block in blocks for s in block.scales)),
+            "d": ListTag(TAG_FLOAT, [Float(block.d) for block in blocks]),
+        }
+    return {"blocks": ListTag(TAG_COMPOUND, [quant_block_tag(block) for block in blocks])}
+
+
 def quant_row_chunk_structure(
     tensor: str,
     first_block: int,
     blocks: Sequence[Q2KBlock | Q3KBlock | Q6KBlock | Q40BlockGroup],
     blocks_per_row: int,
     data_version: int = DEFAULT_DATA_VERSION,
+    *,
+    cache_key: str = "",
 ) -> dict:
     if blocks_per_row <= 0 or len(blocks) % blocks_per_row:
         raise ValueError("quant row chunk requires complete rows")
     rows = [
-        {
-            "blocks": ListTag(
-                TAG_COMPOUND,
-                [quant_block_tag(block) for block in blocks[offset : offset + blocks_per_row]],
-            )
-        }
+        _quant_row(blocks[offset : offset + blocks_per_row])
         for offset in range(0, len(blocks), blocks_per_row)
     ]
     rows.reverse()
     marker_data = {
-        "schema": Int(2),
+        "schema": Int(3),
+        "cache_key": cache_key,
         "tensor": tensor,
         "first_block": Long(first_block),
         "row_count": Int(len(rows)),
@@ -228,6 +241,8 @@ def write_quant_row_chunk(
     blocks: Sequence[Q2KBlock | Q3KBlock | Q6KBlock | Q40BlockGroup],
     blocks_per_row: int,
     data_version: int = DEFAULT_DATA_VERSION,
+    *,
+    cache_key: str = "",
 ) -> None:
     write_gzip_nbt(
         path,
@@ -237,6 +252,7 @@ def write_quant_row_chunk(
             blocks,
             blocks_per_row,
             data_version,
+            cache_key=cache_key,
         ),
     )
 
